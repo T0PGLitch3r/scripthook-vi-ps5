@@ -70,6 +70,59 @@ inline int Mix(int dst, int src, int a) {  // a in 0..256
     return dst + (((src - dst) * a) >> 8);
 }
 
+// ---- HDR10
+// ln, exp and pow without libm: the overlay runs on threads where only plain code is known to be safe, and
+// it needs them once per item colour, not per pixel.
+double Ln(double x) {  // x > 0
+    constexpr double kLn2 = 0.69314718055994530942;
+    int e = 0;
+    while (x >= 2.0) x *= 0.5, ++e;
+    while (x < 1.0) x *= 2.0, --e;
+    const double y = (x - 1.0) / (x + 1.0), y2 = y * y;  // ln x = 2 atanh(y), y in [0, 1/3)
+    double term = y, sum = 0.0;
+    for (int k = 1; k < 60; k += 2) {
+        sum += term / k;
+        term *= y2;
+    }
+    return 2.0 * sum + e * kLn2;
+}
+double Exp(double x) {
+    constexpr double kLn2 = 0.69314718055994530942;
+    if (x < -700.0) return 0.0;
+    int n = static_cast<int>(x / kLn2);
+    if (x < n * kLn2) --n;
+    const double r = x - n * kLn2;  // [0, ln 2)
+    double term = 1.0, sum = 1.0;
+    for (int k = 1; k < 30; ++k) {
+        term *= r / k;
+        sum += term;
+    }
+    for (; n > 0; --n) sum *= 2.0;
+    for (; n < 0; ++n) sum *= 0.5;
+    return sum;
+}
+double Pow(double a, double b) { return a <= 0.0 ? 0.0 : Exp(b * Ln(a)); }
+
+double SrgbToLinear(int v8) {
+    const double v = v8 / 255.0;
+    return v <= 0.04045 ? v / 12.92 : Pow((v + 0.055) / 1.055, 2.4);
+}
+int PqCode(double nits) {  // SMPTE ST 2084 inverse EOTF, 10-bit full range
+    constexpr double m1 = 0.1593017578125, m2 = 78.84375, c1 = 0.8359375, c2 = 18.8515625, c3 = 18.6875;
+    const double y = nits <= 0.0 ? 0.0 : (nits >= 10000.0 ? 1.0 : nits / 10000.0);
+    const double ym = Pow(y, m1);
+    const double n = Pow((c1 + c2 * ym) / (1.0 + c3 * ym), m2);
+    const int code = static_cast<int>(n * 1023.0 + 0.5);
+    return code < 0 ? 0 : (code > 1023 ? 1023 : code);
+}
+
+// A colour as the surface stores it: 0..255 channels, or 0..1023 HDR10 code values on an HDR10 surface.
+Rgba ForSurface(const Rgba& c, std::uint32_t format) {
+    if (format != SHVI_PS5_FMT_R10G10B10A2_HDR10) return c;
+    const Hdr10 h = ToHdr10(std::uint32_t(c.r) << 24 | std::uint32_t(c.g) << 16 | std::uint32_t(c.b) << 8 | 0xFFu);
+    return {h.r, h.g, h.b, c.a};
+}
+
 // src-over of colour c with coverage a (0..256) onto one pixel.
 inline void Blend(std::uint32_t* p, std::uint32_t format, const Rgba& c, int a) {
     if (a <= 0) return;
@@ -99,6 +152,14 @@ inline void Blend(std::uint32_t* p, std::uint32_t format, const Rgba& c, int a) 
         int r = Mix(int((d >> 20) & 0x3FF), ten(c.r), a), g = Mix(int((d >> 10) & 0x3FF), ten(c.g), a);
         int b = Mix(int(d & 0x3FF), ten(c.b), a);
         *p = 3u << 30 | std::uint32_t(r) << 20 | std::uint32_t(g) << 10 | std::uint32_t(b);
+        return;
+    }
+    case SHVI_PS5_FMT_R10G10B10A2_HDR10: {  // R 0..9, G 10..19, B 20..29, A 30..31; c holds code values
+        // Blending the PQ codes, not linear light: PQ is close to perceptual, as sRGB is for SDR menus.
+        if (a >= 256) { *p = 3u << 30 | std::uint32_t(c.b) << 20 | std::uint32_t(c.g) << 10 | std::uint32_t(c.r); return; }
+        int r = Mix(int(d & 0x3FF), c.r, a), g = Mix(int((d >> 10) & 0x3FF), c.g, a);
+        int b = Mix(int((d >> 20) & 0x3FF), c.b, a);
+        *p = 3u << 30 | std::uint32_t(b) << 20 | std::uint32_t(g) << 10 | std::uint32_t(r);
         return;
     }
     default: {  // SHVI_PS5_FMT_B8G8R8A8: bytes B, G, R, A (A8R8G8B8 as a little-endian word)
@@ -164,6 +225,7 @@ bool DrawRect(const shvi_ps5_surface& s, const View& v, const draw::Item& it) {
     x1 = std::min(x1, int(s.width)), y1 = std::min(y1, int(s.height));
     Rgba c = Unpack(it.rgba);
     if (x0 >= x1 || y0 >= y1 || c.a == 0) return false;
+    c = ForSurface(c, s.format);
     const int a = c.a == 255 ? 256 : c.a;
     const Target t(s);
     for (int y = y0; y < y1; ++y)
@@ -175,6 +237,7 @@ bool DrawText(const shvi_ps5_surface& s, const View& v, const draw::Item& it) {
     const float px = it.scale * v.H * kTextScale;
     Rgba c = Unpack(it.rgba);
     if (!(px >= 1.0f) || it.text.empty() || c.a == 0) return false;
+    c = ForSurface(c, s.format);
     const Face& face = FaceOf(it.font);
     const float k = px / kBakePx;
     float pen = it.x * v.W - static_cast<float>(v.ox);
@@ -257,6 +320,17 @@ std::size_t TiledOffset(std::uint32_t x, std::uint32_t y, std::uint32_t pitch) {
     return reinterpret_cast<std::uintptr_t>(Target(s).At(int(x), int(y)));
 }
 
+Hdr10 ToHdr10(std::uint32_t rgba) {
+    const double r = SrgbToLinear(int(rgba >> 24)), g = SrgbToLinear(int((rgba >> 16) & 0xFF));
+    const double b = SrgbToLinear(int((rgba >> 8) & 0xFF));
+    // BT.709 -> BT.2020 primaries, linear light (ITU-R BT.2087)
+    const double r2 = 0.6274 * r + 0.3293 * g + 0.0433 * b;
+    const double g2 = 0.0691 * r + 0.9195 * g + 0.0114 * b;
+    const double b2 = 0.0164 * r + 0.0880 * g + 0.8956 * b;
+    return {PqCode(r2 * kHdrReferenceWhiteNits), PqCode(g2 * kHdrReferenceWhiteNits),
+            PqCode(b2 * kHdrReferenceWhiteNits)};
+}
+
 float TextWidthPx(std::string_view text, float px, int font) {
     std::uint32_t sum = 0;
     ForEachGlyph(text, FaceOf(font), [&](const BakedGlyph& g) { sum += g.advance; });
@@ -283,6 +357,7 @@ void Fill(const shvi_ps5_surface& s, std::uint32_t rgba) {
     if (!s.pixels || s.pitch < s.width) return;
     Rgba c = Unpack(rgba);
     c.a = 255;
+    c = ForSurface(c, s.format);
     const Target t(s);
     for (int y = 0; y < int(s.height); ++y)
         for (int x = 0; x < int(s.width); ++x) Blend(t.At(x, y), s.format, c, 256);

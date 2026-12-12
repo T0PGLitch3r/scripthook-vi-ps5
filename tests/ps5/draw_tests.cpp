@@ -154,6 +154,23 @@ static void TestFormats() {
     CHECK(ten.At(3, 3) == 0xFFFFFFFFu);
     Rasterize({Rect(0, 0, 1, 1, 0x00FF00FF)}, ten.s);
     CHECK(ten.At(3, 3) == (0xC0000000u | 0x3FFu << 10));
+    // HDR10 (GTA VI's scan-out on HDR output): R in the low bits, code values are PQ of BT.2020 at the
+    // 203-nit reference white. sRGB white -> PQ(203 nits) = 0.5806 -> code 594 on every channel.
+    const Hdr10 white = ToHdr10(0xFFFFFFFF);
+    CHECK(white.r == white.g && white.g == white.b && white.r >= 592 && white.r <= 596);
+    const Hdr10 black = ToHdr10(0x000000FF);
+    CHECK(black.r == 0 && black.g == 0 && black.b == 0);
+    const Hdr10 red = ToHdr10(0xFF0000FF);  // BT.709 red is inside BT.2020: R high, G and B low but not 0
+    CHECK(red.r > red.g && red.g > red.b && red.b > 0 && red.r < white.r);
+    Image hdr(8, 8, SHVI_PS5_FMT_R10G10B10A2_HDR10);
+    CHECK(hdr.At(0, 0) == 0xC0000000u);  // the black fill
+    Rasterize({Rect(0, 0, 1, 1, 0xFF0000FF)}, hdr.s);
+    CHECK(hdr.At(3, 3) == (0xC0000000u | std::uint32_t(red.b) << 20 | std::uint32_t(red.g) << 10 | std::uint32_t(red.r)));
+    // Half-transparent white over black lands half-way in code values.
+    Image half(8, 8, SHVI_PS5_FMT_R10G10B10A2_HDR10);
+    Rasterize({Rect(0, 0, 1, 1, 0xFFFFFF80)}, half.s);
+    const int mid = int(half.At(3, 3) & 0x3FF);
+    CHECK(mid >= white.r / 2 - 3 && mid <= white.r / 2 + 3);
     // The pitch padding past the width is never written.
     Image padded(10, 4, SHVI_PS5_FMT_B8G8R8A8, 6);
     Rasterize({Rect(0, 0, 1, 1, 0xFFFFFFFF), Text("WWWWWWWW", 0, 0, 1.0f, 0)}, padded.s);

@@ -34,8 +34,10 @@ enum {
     SHVI_PS5_FMT_B8G8R8A8 = 0,    /* bytes B,G,R,A: video out A8R8G8B8 */
     SHVI_PS5_FMT_R8G8B8A8 = 1,    /* bytes R,G,B,A: video out A8B8G8R8 */
     SHVI_PS5_FMT_A2R10G10B10 = 2, /* A 31..30, R 29..20, G 19..10, B 9..0 */
-    SHVI_PS5_FMT_R8G8B8A8_STRAIGHT = 3 /* bytes R,G,B,A with straight alpha: an offscreen texture that the
-                                        * GPU alpha-blends later (the GPU overlay); starts transparent */
+    SHVI_PS5_FMT_R8G8B8A8_STRAIGHT = 3, /* bytes R,G,B,A with straight alpha: an offscreen texture that the
+                                         * GPU alpha-blends later (the GPU overlay); starts transparent */
+    SHVI_PS5_FMT_R10G10B10A2_HDR10 = 4  /* R 9..0, G 19..10, B 29..20, A 31..30, HDR10 signal: BT.2020
+                                         * primaries, PQ (SMPTE ST 2084). GTA VI's scan-out on HDR output */
 };
 
 /* Memory layouts of a surface. */

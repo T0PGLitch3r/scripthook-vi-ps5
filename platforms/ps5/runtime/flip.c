@@ -14,12 +14,20 @@ static uint64_t tiled_bytes(uint32_t w, uint32_t h) {
     return tw * th * 0x10000ull;
 }
 
-static void fill_surface(shvi_ps5_surface* s, uint64_t va, uint32_t w, uint32_t h, uint32_t pitch) {
+int shvi_ps5_flip_format(uint32_t game_format) {
+    switch (game_format) {
+    case SHVI_PS5_GAME_FMT_R8G8B8A8: return SHVI_PS5_FMT_R8G8B8A8;
+    case SHVI_PS5_GAME_FMT_R10G10B10A2: return SHVI_PS5_FMT_R10G10B10A2_HDR10;
+    default: return -1;
+    }
+}
+
+static void fill_surface(shvi_ps5_surface* s, uint64_t va, uint32_t w, uint32_t h, uint32_t pitch, uint32_t fmt) {
     s->pixels = (void*)(uintptr_t)va;
     s->width = w;
     s->height = h;
     s->pitch = pitch;
-    s->format = SHVI_PS5_FMT_R8G8B8A8;
+    s->format = fmt;
     s->tiling = SHVI_PS5_TILE_GFX10_64K_R_X;
 }
 
@@ -31,6 +39,8 @@ int shvi_ps5_flip_plan(const shvi_ps5_flip_raw* raw, int front_only,
     if (raw->count < 1 || raw->count > 8) return 0;
     if (raw->width < 1 || raw->width > 7680) return 0;
     if (raw->height < 1 || raw->height > 4320) return 0;
+    const int fmt = shvi_ps5_flip_format(raw->format);
+    if (fmt < 0) return 0;
 
     /* Tie the dims to the real allocation. A tiled surface of these dims must fit inside the gap between
      * two scan-out buffers. The game allocates them one buffer-size apart. This rejects a stale or
@@ -50,13 +60,13 @@ int shvi_ps5_flip_plan(const shvi_ps5_flip_raw* raw, int front_only,
     if (front_only) {
         if (raw->current >= raw->count) return 0;
         if (!raw->buffers[raw->current]) return 0;
-        fill_surface(&out[n++], raw->buffers[raw->current], raw->width, raw->height, pitch);
+        fill_surface(&out[n++], raw->buffers[raw->current], raw->width, raw->height, pitch, (uint32_t)fmt);
         return n;
     }
 
     for (uint32_t i = 0; i < raw->count && n < maxOut; ++i) {
         if (!raw->buffers[i]) continue;
-        fill_surface(&out[n++], raw->buffers[i], raw->width, raw->height, pitch);
+        fill_surface(&out[n++], raw->buffers[i], raw->width, raw->height, pitch, (uint32_t)fmt);
     }
     return n;
 }

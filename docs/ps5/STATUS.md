@@ -2,6 +2,18 @@
 
 ## Done
 
+- **Flip-buffer overlay on HDR output (2026-12-12, ps5-01.002.001).** On HDR output GTA VI scans out 10-bit
+  `R10G10B10A2` (format code 24 at `flip_dims + 0x10`; 28 = `R8G8B8A8` on SDR output). The overlay wrote
+  8-bit RGBA into it, so menus drawn on this path came out magenta and cyan, and translucent fills mangled the
+  frame behind them.
+  - The runtime now reads the code each frame and draws in that format. On HDR10 it converts each colour to
+    BT.2020 and PQ at the 203-nit reference white (BT.2408), then blends the code values. An unknown code
+    draws nothing.
+  - Who uses this path: every mod whose image leaves no flexible memory for the GPU overlay's 2 MB block.
+    Kerosene (3.3 MB image) is one: the loader logs "available flexible memory 0" and every block size fails.
+    With the sample trainer (1.4 MB) the block fits, but then `scePthreadCreate` for the runtime thread fails
+    with `0x80020023`, so the trainer has no fallback either.
+
 - **GPU draw backend with our own texture (2026-12-02, proven on hardware).** The menu is now drawn by the game's own renderer, not by the CPU into the scan-out buffer (`runtime/gpu_overlay.h`).
   - **How a frame is drawn:**
     1. After each engine frame, on the tick, the frame's `UI_DRAW_*` list is rasterized into our own linear RGBA8 texture (straight alpha). Only the bounding box is drawn, laid out on a virtual 2560×1440 screen, and only when the content changes.

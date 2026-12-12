@@ -155,6 +155,9 @@ extern "C" {
 #define SHVI_PS5_RVA_FLIP_CURRENT_INDEX 0xE7BB968ull /* uint32 index of the buffer on screen now (front) */
 #define SHVI_PS5_RVA_FLIP_DIMS         0xE7BBA84ull /* uint64: width (low 32) x height (high 32) */
 #define SHVI_PS5_FLIP_TABLE_STRIDE     32u          /* bytes per buffer-table entry */
+/* uint32 scan-out pixel format, 16 bytes after the dims (DXGI numbering): 28 R8G8B8A8_UNORM on SDR output
+ * (probe, 2026-11-27), 24 R10G10B10A2_UNORM on HDR output (2026-12-12, ps5-01.002.001). */
+#define SHVI_PS5_FLIP_FORMAT_OFFSET    0x10u
 
 /* Magic at the head of the control page. It identifies a SHVI control page. It
  * also works as the "already loaded" guard. */

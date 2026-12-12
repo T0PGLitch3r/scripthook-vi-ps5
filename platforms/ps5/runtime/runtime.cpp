@@ -472,6 +472,17 @@ static void shvi_ps5_overlay(void) {
     std::uint64_t wh = *reinterpret_cast<volatile std::uint64_t*>(static_cast<std::uintptr_t>(pr.flip_dims));
     raw.width = static_cast<std::uint32_t>(wh);
     raw.height = static_cast<std::uint32_t>(wh >> 32);
+    raw.format = *reinterpret_cast<volatile std::uint32_t*>(
+        static_cast<std::uintptr_t>(pr.flip_dims + SHVI_PS5_FLIP_FORMAT_OFFSET));
+    // Say once per change which scan-out format the menu is drawn in (the output can switch SDR <-> HDR).
+    static std::uint32_t loggedFormat = ~0u;
+    if (raw.format != loggedFormat) {
+        loggedFormat = raw.format;
+        const int f = shvi_ps5_flip_format(raw.format);
+        LogLine(f == SHVI_PS5_FMT_R10G10B10A2_HDR10 ? "flip overlay: scan-out is 10-bit HDR10; the menu is drawn in PQ"
+                : f == SHVI_PS5_FMT_R8G8B8A8        ? "flip overlay: scan-out is 8-bit SDR"
+                                                    : "flip overlay: unknown scan-out format; the menu is not drawn");
+    }
     std::uint32_t n = raw.count < 8 ? raw.count : 8;
     for (std::uint32_t i = 0; i < n; ++i)
         raw.buffers[i] = *reinterpret_cast<volatile std::uint64_t*>(

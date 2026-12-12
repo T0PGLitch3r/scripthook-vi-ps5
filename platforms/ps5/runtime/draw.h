@@ -75,6 +75,13 @@ int Rasterize(const draw::Frame& frame, const shvi_ps5_surface& s);
 // surface, so a region looks exactly like that part of the full-screen draw. Rasterize = the whole screen.
 int RasterizeRegion(const draw::Frame& frame, const shvi_ps5_surface& s, int ox, int oy, std::uint32_t screenW,
                     std::uint32_t screenH);
+// HDR10 output: menu colours are sRGB, shown at the SDR reference white of BT.2408 (203 nits), converted
+// to BT.2020 primaries and PQ-encoded. ToHdr10 gives the 10-bit code values of 0xRRGGBBAA (alpha ignored).
+inline constexpr double kHdrReferenceWhiteNits = 203.0;
+struct Hdr10 {
+    int r, g, b;
+};
+Hdr10 ToHdr10(std::uint32_t rgba);
 // Fills `s` with one colour (0xRRGGBBAA): dry-run backdrops and tests.
 void Fill(const shvi_ps5_surface& s, std::uint32_t rgba);
 
