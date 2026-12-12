@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.1](https://github.com/modpapi/scripthook-vi-ps5/compare/v0.3.0...v0.3.1) (2026-12-12)
+
+
+### Fixes
+
+* **runtime:** draw the flip overlay in the game's scan-out format (HDR10) ([#16](https://github.com/modpapi/scripthook-vi-ps5/issues/16)) ([64462f1](https://github.com/modpapi/scripthook-vi-ps5/commit/64462f181d39363025fdd343e1583a9e9a517377))
+
 ## [0.3.0](https://github.com/modpapi/scripthook-vi-ps5/compare/v0.2.0...v0.3.0) (2026-12-12)
 
 
