@@ -35,12 +35,19 @@
 #include <ps5/klog.h>
 
 #include "dynsym.h"
+#include "kcall.h"
 #include "target.h"
 
 /* ---- privilege-swapped ptrace (SDK privilege-swap pattern) --------------- */
 
 static int
 sys_ptrace(int request, pid_t pid, caddr_t addr, int data) {
+    /* With the ptrace-free transport planted, an attach would stop the game with the stub mid-flight. */
+    if (request == PT_ATTACH && shvi_kcall_active()) {
+        klog_printf("shvi: refusing PT_ATTACH: the ptrace-free transport is active\n");
+        errno = EPERM;
+        return -1;
+    }
     uint8_t privcaps[16];
     memset(privcaps, 0xff, sizeof(privcaps));
     pid_t mypid = getpid();
@@ -82,6 +89,12 @@ int
 remote_begin(remote_ctx *c, pid_t pid) {
     memset(c, 0, sizeof(*c));
     c->pid = pid;
+
+    /* Ptrace-free: calls go through the kcall stub; nothing to attach. Stage in the kcall scratch page. */
+    if (shvi_kcall_active()) {
+        c->scratch = (intptr_t)(shvi_kcall_scratch() + SHVI_SCRATCH_OFF);
+        return 0;
+    }
 
     if (sys_ptrace(PT_ATTACH, pid, 0, 0)) {
         klog_printf("shvi: PT_ATTACH failed (errno %d)\n", errno);
@@ -138,6 +151,9 @@ int64_t
 remote_call(remote_ctx *c, intptr_t fn,
             uint64_t a0, uint64_t a1, uint64_t a2,
             uint64_t a3, uint64_t a4, uint64_t a5, int *ok) {
+    if (shvi_kcall_active() && !c->attached) {
+        return shvi_kcall((uint64_t)fn, a0, a1, a2, a3, a4, a5, (uint64_t)c->stack_top, ok);
+    }
     struct reg r = c->saved;
     r.r_rip = fn;
     r.r_rdi = a0;
@@ -215,11 +231,55 @@ remote_resolve(pid_t pid, const char *sym) {
     return resolve(pid, sym);
 }
 
+/* ---- system flexible memory ------------------------------------------------ *
+ * GTA VI leaves only ~2 MiB of its own flexible-memory budget free, which the overlay, the stacks and the
+ * pages below quickly exhaust. sceKernelMapNamedSystemFlexibleMemory maps from the system's pool instead, so
+ * the loader takes everything from there first and falls back to the game's budget only when it refuses.
+ * int sceKernelMapNamedSystemFlexibleMemory(void **addr_inout, size_t len, int prot, int flags, const char *name) */
+static int64_t
+sysflex_map(remote_ctx *c, uint64_t hint, size_t len, int prot) {
+    static int logged_fail = 0;
+    intptr_t fn = resolve(c->pid, "sceKernelMapNamedSystemFlexibleMemory");
+    if (!fn) {
+        if (!logged_fail++) klog_printf("shvi: sysflex: sceKernelMapNamedSystemFlexibleMemory unresolved\n");
+        return -1;
+    }
+    static const char name[] = "shvi";
+    const intptr_t addr_slot = c->scratch + 0x400, name_addr = c->scratch + 0x410;
+    if (shvi_copyin(c->pid, &hint, addr_slot, 8) || shvi_copyin(c->pid, name, name_addr, sizeof name)) return -1;
+    const size_t alen = (len + 0x3fff) & ~(size_t)0x3fff;
+    int ok = 0;
+    int rc = (int)remote_call(c, fn, (uint64_t)addr_slot, alen, (uint64_t)prot, 0, (uint64_t)name_addr, 0, &ok);
+    uint64_t got = 0;
+    if (ok && rc == 0 && shvi_copyout(c->pid, addr_slot, &got, 8) == 0 && got) {
+        klog_printf("shvi: sysflex: %#zx bytes (prot %#x) from system flexible memory at %#llx\n", alen, prot,
+                    (unsigned long long)got);
+        return (int64_t)got;
+    }
+    if (logged_fail++ < 4) {
+        klog_printf("shvi: sysflex: map %#zx prot %#x -> ok %d rc %#x; using the game's budget\n", alen, prot, ok,
+                    (unsigned)rc);
+    }
+    return -1;
+}
+
+int64_t
+remote_mmap_sysflex(remote_ctx *c, size_t len, int prot, int *ok) {
+    int64_t a = sysflex_map(c, 0, len, prot);
+    *ok = a != -1;
+    return a;
+}
+
 /* ---- remote mmap/munmap convenience (resolve in libkernel, remote-call) --- */
 
 int64_t
 remote_mmap(remote_ctx *c, size_t len, int prot, int *ok) {
     *ok = 0;
+    int64_t sys = sysflex_map(c, 0, len, prot);
+    if (sys != -1) {
+        *ok = 1;
+        return sys;
+    }
     intptr_t fn = resolve(c->pid, "mmap");
     if (!fn) {
         return -1;
@@ -239,6 +299,16 @@ remote_mmap(remote_ctx *c, size_t len, int prot, int *ok) {
 int64_t
 remote_mmap_hint(remote_ctx *c, int64_t addr, size_t len, int prot, int *ok) {
     *ok = 0;
+    /* System memory first; keep it only if it landed within 1 GiB of the hint (the callers need rel32 reach). */
+    int64_t sys = sysflex_map(c, (uint64_t)addr, len, prot);
+    if (sys != -1) {
+        uint64_t d = (uint64_t)sys > (uint64_t)addr ? (uint64_t)sys - (uint64_t)addr : (uint64_t)addr - (uint64_t)sys;
+        if (d < 0x40000000ull) {
+            *ok = 1;
+            return sys;
+        }
+        remote_munmap(c, sys, len);
+    }
     intptr_t fn = resolve(c->pid, "mmap");
     if (!fn) {
         return -1;

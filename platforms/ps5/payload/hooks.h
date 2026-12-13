@@ -38,6 +38,7 @@ typedef struct {
 
     uint64_t pad_slot;     /* the GOT slot, for uninstall */
     uint64_t pad_original; /* the scePadReadState it held */
+    uint64_t pad_thunk;    /* what the slot holds once hooked (the image's shvi_ps5_pad_thunk) */
 
     uint64_t tick_callsite;
     uint8_t  tick_orig[5]; /* the original call bytes at the call-site, for uninstall */

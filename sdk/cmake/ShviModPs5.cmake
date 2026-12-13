@@ -122,6 +122,8 @@ function(shvi_add_ps5_loader)
   set(srcs ${P}/main.c ${P}/proc.c ${P}/proc_select.c ${P}/inject.c ${P}/detour.c
            ${P}/elfmap.c ${P}/dynsym.c ${P}/imgmap.c ${P}/profile.c ${P}/hooks.c ${P}/notify.c
            ${P}/target.c ${P}/scan.c ${P}/resolve.c ${P}/targets_ps5.c
+           # the ptrace-free transport and the loader.log file logging (v14/v15)
+           ${P}/kcall.c ${P}/klogfile.c ${P}/state.c
            # the native handler-id check and sweep (resolve.c), shared with the runtime
            ${SHVI_PS5_RUNTIME_DIR}/native_call.c)
   add_executable(shvi_loader ${srcs})
@@ -129,7 +131,8 @@ function(shvi_add_ps5_loader)
   target_compile_definitions(shvi_run PRIVATE SHVI_FORCE_RUN)
   set_target_properties(shvi_loader PROPERTIES SUFFIX ".elf" C_STANDARD 11)
   set_target_properties(shvi_run PROPERTIES OUTPUT_NAME ScriptHookVI SUFFIX ".elf" C_STANDARD 11)
-  target_compile_options(shvi_loader PRIVATE -Wall -Wextra -O2)
-  target_compile_options(shvi_run PRIVATE -Wall -Wextra -O2)
+  # every klog_printf in the loader also goes to /data/shvi/loader.log (klogfile.h)
+  target_compile_options(shvi_loader PRIVATE -Wall -Wextra -O2 -include ${P}/klogfile.h)
+  target_compile_options(shvi_run PRIVATE -Wall -Wextra -O2 -include ${P}/klogfile.h)
   install(TARGETS shvi_loader shvi_run RUNTIME DESTINATION ps5)
 endfunction()

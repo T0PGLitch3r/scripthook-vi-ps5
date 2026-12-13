@@ -17,7 +17,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stddef.h>
 #include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
 
 #include <ps5/klog.h>
 #include <ps5/kernel.h>
@@ -28,6 +31,8 @@
 #include "dynsym.h"
 #include "imgmap.h"
 #include "hooks.h"
+#include "kcall.h"
+#include "state.h"
 #include "notify.h"
 #include "profile.h"
 #include "target.h"
@@ -36,6 +41,7 @@
 #define LOG_PATH LOG_DIR "/hello.log"
 #define MODS_DIR LOG_DIR "/mods"
 #define PREFLIGHT_PATH LOG_DIR "/preflight.txt"
+#define STATE_PATH LOG_DIR "/state.bin"   /* the last successful install (see install_record) */
 
 /* Counts the <name>.elf files in MODS_DIR. Writes their names to out, comma separated. */
 static int
@@ -206,6 +212,31 @@ run_preflight(pid_t pid) {
     return unresolved ? 5 : 0;
 }
 
+/* Logs how much of the game's own flexible-memory budget is left, at a named point of the install. */
+static void
+shvi_log_flex(pid_t pid, const char *when) {
+    intptr_t fn = remote_resolve(pid, "sceKernelAvailableFlexibleMemorySize");
+    if (!fn) {
+        mem_log("mem: %s: sceKernelAvailableFlexibleMemorySize unresolved", when);
+        return;
+    }
+    remote_ctx c;
+    if (remote_begin(&c, pid)) {
+        remote_end(&c);
+        mem_log("mem: %s: attach failed", when);
+        return;
+    }
+    uint64_t zero = 0, avail = 0;
+    if (!shvi_copyin(pid, &zero, c.scratch, 8)) {
+        int ok = 0;
+        int rc = (int)remote_call(&c, fn, (uint64_t)c.scratch, 0, 0, 0, 0, 0, &ok);
+        shvi_copyout(pid, c.scratch, &avail, 8);
+        mem_log("mem: %-28s game flexible memory free %llu KiB (rc %#x)", when, (unsigned long long)(avail >> 10),
+                (unsigned)rc);
+    }
+    remote_end(&c);
+}
+
 /* Map the first mod image into the game. Run its C++ static constructors (DT_INIT_ARRAY). Then call
  * shvi_ps5_runtime_start from inside the game. The image stays resident, and we detach. The runtime's own
  * klog banner proves its code ran inside GTA VI.
@@ -216,7 +247,7 @@ run_preflight(pid_t pid) {
  * detach. So the host exists before any thunk can fire. So the install's own attach does not nest inside
  * ours. */
 static int
-run_map_image(pid_t pid, int install_hooks) {
+run_map_image(pid_t pid, int install_hooks, shvi_hooks_state *hk_out) {
     char modpath[256];
     if (!first_mod_path(modpath, sizeof(modpath))) {
         shvi_notify("shvi: map-image: no mod image in %s", MODS_DIR);
@@ -235,8 +266,10 @@ run_map_image(pid_t pid, int install_hooks) {
         return 4;
     }
 
+    shvi_log_flex(pid, "before mapping the mod");
     shvi_mapped_image m;
     int rc = shvi_map_image(pid, elf, len, &m);
+    shvi_log_flex(pid, "after mapping the mod");
     if (rc != 0) {
         shvi_notify("shvi: map-image failed (rc %d, %d unresolved)", rc, m.nunresolved);
         free(elf);
@@ -324,6 +357,7 @@ run_map_image(pid_t pid, int install_hooks) {
     }
     remote_munmap(&c, stk, kCallStack);
     remote_end(&c);
+    shvi_log_flex(pid, "after the mod started");
 
     /* Install the in-game hooks now that the runtime is up and we have detached (hooks.c re-attaches for
      * its own control-page mmap). Only when the runtime actually started; a failed start left nothing to
@@ -333,7 +367,12 @@ run_map_image(pid_t pid, int install_hooks) {
     memset(&hk, 0, sizeof(hk));
     if (install_hooks && start_ok) {
         hrc = shvi_hooks_install(pid, &m, &img, elf, len, &hk);
+        shvi_log_flex(pid, "after the hooks");
+        if (hrc == 0 && (hk.installed & SHVI_PROF_PAD) && hk.pad_thunk) {
+            shvi_install_record_write(pid, STATE_PATH, &hk, &m, modpath);
+        }
     }
+    if (hk_out) *hk_out = hk;
     free(elf);
 
     if (install_hooks) {
@@ -357,13 +396,58 @@ run_map_image(pid_t pid, int install_hooks) {
 /* Map and (optionally) hook. Retry the borrowed-thread start a few times if it faults (code 10). Each
  * run_map_image attempt cleans up its own mapping on failure. So a retry starts from a clean slate. */
 static int
-run_map_image_retry(pid_t pid, int install_hooks) {
+run_map_image_retry(pid_t pid, int install_hooks, shvi_hooks_state *hk_out) {
     int rc = 10;
     for (int attempt = 1; attempt <= 3 && rc == 10; ++attempt) {
         if (attempt > 1) {
             shvi_notify("shvi: start faulted on the borrowed thread; retry %d/3", attempt);
         }
-        rc = run_map_image(pid, install_hooks);
+        rc = run_map_image(pid, install_hooks, hk_out);
+    }
+    return rc;
+}
+
+/* The player's path (ScriptHookVI.elf): no ptrace. Plant the kcall stub, map + start + hook, take the stub
+ * out again. A second send into a game that already runs the hooks only says so: it changes nothing. */
+static int
+run_noptrace(pid_t pid) {
+    shvi_install_record rec;
+    if (shvi_install_record_live(pid, STATE_PATH, &rec)) {
+        klog_printf("shvi: already running in this game (pid %d, %s, ctrl %#llx); nothing to do\n", pid, rec.mod,
+                    (unsigned long long)rec.ctrl_addr);
+        shvi_notify("ScriptHook VI is already running (%s). L1+R3 opens the mod menu. "
+                    "To load a different mod, restart GTA VI - no PS5 reboot needed.", rec.mod);
+        return 0;
+    }
+
+    /* Plant the stub. Right after the game starts its image may not be fully laid out yet (no cave /
+     * regions), so wait for it rather than failing the send. */
+    int krc = 0;
+    for (int attempt = 1; attempt <= 12; ++attempt) {
+        krc = shvi_kcall_init(pid);
+        if (krc == 0) break;
+        const int loading = krc == SHVI_KCALL_E_NOCAVE || krc == SHVI_KCALL_E_REGIONS;
+        const int maybe_loading = krc == SHVI_KCALL_E_PADSLOT && attempt < 3;
+        if (!loading && !maybe_loading) break;
+        if (attempt == 1) shvi_notify("ScriptHook VI: waiting for GTA VI to finish loading...");
+        usleep(5u * 1000u * 1000u);
+    }
+    if (krc == SHVI_KCALL_E_PADSLOT) {
+        shvi_notify("shvi: controller hook point not found (-2); nothing was changed. If ScriptHook VI was already "
+                    "sent in this game session it is still running (L1+R3). Otherwise restart GTA VI.");
+        return 4;
+    }
+    if (krc != 0) {
+        shvi_notify("shvi: ptrace-free loader could not start (%d); nothing was changed. Load into story mode "
+                    "and send again.", krc);
+        return 4;
+    }
+
+    shvi_hooks_state hk;
+    memset(&hk, 0, sizeof hk);
+    int rc = run_map_image_retry(pid, 1, &hk);
+    if (shvi_kcall_active()) {
+        shvi_kcall_shutdown(pid, hk.ctrl_addr, offsetof(shvi_ps5_control_page, pad_original));
     }
     return rc;
 }
@@ -429,6 +513,8 @@ run_probe_tramp(pid_t pid) {
 
 int
 main(int argc, char *argv[]) {
+    shvi_filelog_banner();
+    shvi_notify("ScriptHookVI v15 (no ptrace) started");
     /* argv[1] may be a mode flag (--jit-selftest), else the process-name override. */
     const char *mode = NULL;
     int ai = 1;
@@ -475,13 +561,17 @@ main(int argc, char *argv[]) {
 
     if (mode && !strcmp(mode, "--map-image")) {
         /* Map the mod image and run shvi_ps5_runtime_start inside the game (no hooks). */
-        return run_map_image_retry(pid, 0);
+        return run_map_image_retry(pid, 0, NULL);
     }
 
     if (mode && !strcmp(mode, "--run")) {
         /* Map and start the runtime. Also install the in-game hooks (pad, tick) and the control page. The
-         * game then drives the menu. */
-        return run_map_image_retry(pid, 1);
+         * game then drives the menu. Ptrace-free (kcall) unless built with SHVI_PTRACE_RUN. */
+#ifdef SHVI_PTRACE_RUN
+        return run_map_image_retry(pid, 1, NULL);
+#else
+        return run_noptrace(pid);
+#endif
     }
 
     if (mode && !strcmp(mode, "--jit-selftest")) {

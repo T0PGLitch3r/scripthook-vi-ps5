@@ -120,11 +120,14 @@ alloc_gpu_mem(pid_t pid, uint64_t *got_size) {
     uint64_t zero[3] = {0, 0, 0}, v0 = 0, v1 = 0;
     int ok = 0;
 
-    /* what is left */
+    /* what is left of the game's own budget (-1: unknown) */
+    uint64_t avail_flex = (uint64_t)-1;
     if (avail_flex_fn && shvi_copyin(pid, zero, s0, 8) == 0) {
         int64_t rc = remote_call(&c, avail_flex_fn, (uint64_t)s0, 0, 0, 0, 0, 0, &ok);
         shvi_copyout(pid, s0, &v0, 8);
-        klog_printf("shvi: gpu-mem: available flexible memory %#llx (rc %#x)\n", (unsigned long long)v0, (unsigned)rc);
+        avail_flex = v0;
+        mem_log("gpu-mem: available flexible memory %#llx (%llu KiB) before the overlay block (rc %#x)",
+                (unsigned long long)v0, (unsigned long long)(v0 >> 10), (unsigned)rc);
     }
     if (avail_dm_fn && dm_size_fn && shvi_copyin(pid, zero, s0, 24) == 0) {
         uint64_t total = (uint64_t)remote_call(&c, dm_size_fn, 0, 0, 0, 0, 0, 0, &ok);
@@ -139,8 +142,27 @@ alloc_gpu_mem(pid_t pid, uint64_t *got_size) {
                                      0x10000ull + 2ull * 1024 * 256 * 4, 0x10000ull + 2ull * 1024 * 128 * 4};
     static const int mtypes[] = {0, 3, 10};
     uint64_t addr = 0;
+
+    /* System flexible memory first: it does not come out of the game's ~2 MiB. */
+    for (size_t si = 0; si < sizeof sizes / sizeof sizes[0] && !addr; ++si) {
+        int sok = 0;
+        int64_t a = remote_mmap_sysflex(&c, sizes[si], SHVI_PROT_CPU_RW_GPU_R, &sok);
+        if (sok) {
+            addr = (uint64_t)a, *got_size = sizes[si];
+            mem_log("gpu-mem: took %#llx (%llu KiB) of SYSTEM flexible memory, CPU RW + GPU read, at %#llx",
+                    (unsigned long long)sizes[si], (unsigned long long)(sizes[si] >> 10), (unsigned long long)a);
+        }
+    }
+
+    /* Then the game's budget, never leaving it less than this free. */
+    const uint64_t kReserve = 0x200000ull;
     for (size_t si = 0; si < sizeof sizes / sizeof sizes[0] && !addr; ++si) {
         const uint64_t size = sizes[si];
+        if (avail_flex != (uint64_t)-1 && size + kReserve > avail_flex) {
+            mem_log("gpu-mem: skip %#llx: would leave less than the reserve %#llx free", (unsigned long long)size,
+                    (unsigned long long)kReserve);
+            continue;
+        }
         for (size_t i = 0; alloc_fn && map_fn && i < sizeof mtypes / sizeof mtypes[0] && !addr; ++i) {
             uint64_t phys = 0;
             if (shvi_copyin(pid, zero, s0, 16)) break;
@@ -165,8 +187,8 @@ alloc_gpu_mem(pid_t pid, uint64_t *got_size) {
             uint64_t va = 0;
             if (ok && (int32_t)rc == 0 && shvi_copyout(pid, s1, &va, 8) == 0 && va) {
                 addr = va, *got_size = size;
-                klog_printf("shvi: gpu-mem: %#llx bytes of flexible memory, CPU RW + GPU read, at %#llx\n",
-                            (unsigned long long)size, (unsigned long long)va);
+                mem_log("gpu-mem: took %#llx (%llu KiB) of flexible memory, CPU RW + GPU read, at %#llx",
+                        (unsigned long long)size, (unsigned long long)(size >> 10), (unsigned long long)va);
             } else {
                 klog_printf("shvi: gpu-mem: flexible %#llx (prot %#x) -> %#x\n", (unsigned long long)size,
                             SHVI_PROT_CPU_RW_GPU_R, (unsigned)rc);
@@ -174,6 +196,12 @@ alloc_gpu_mem(pid_t pid, uint64_t *got_size) {
         }
     }
     (void)s2;
+    if (avail_flex_fn && shvi_copyin(pid, zero, s0, 8) == 0) {
+        remote_call(&c, avail_flex_fn, (uint64_t)s0, 0, 0, 0, 0, 0, &ok);
+        shvi_copyout(pid, s0, &v0, 8);
+        mem_log("gpu-mem: available flexible memory after: %#llx (%llu KiB)%s", (unsigned long long)v0,
+                (unsigned long long)(v0 >> 10), addr ? "" : " (no overlay block taken)");
+    }
     remote_end(&c);
     return addr;
 }
@@ -331,10 +359,40 @@ spawn_runtime_thread(pid_t pid, uint64_t ctrl_addr, uint64_t entry) {
         klog_printf("shvi: hooks: attach for runtime-thread spawn failed\n");
         return -1;
     }
+    /* Give the thread its own 256 KiB stack from system memory (the default one comes out of the game's
+     * small budget): attr at ctrl+0x820, scePthreadAttrInit / Setstackaddr / Setstacksize. Any failure
+     * falls back to the default attr (NULL). */
+    uint64_t attr_arg = 0;
+    {
+        const size_t kStack = 0x40000;
+        intptr_t attr_init = remote_resolve(pid, "scePthreadAttrInit");
+        intptr_t set_addr = remote_resolve(pid, "scePthreadAttrSetstackaddr");
+        intptr_t set_size = remote_resolve(pid, "scePthreadAttrSetstacksize");
+        int sok = 0, aok = 0;
+        if (attr_init && set_addr && set_size) {
+            int64_t stk = remote_mmap_sysflex(&c, kStack, PROT_READ | PROT_WRITE, &sok);
+            if (sok) {
+                const uint64_t attr = ctrl_addr + 0x820;
+                int64_t r1 = remote_call(&c, attr_init, attr, 0, 0, 0, 0, 0, &aok);
+                int64_t r2 = -1, r3 = -1;
+                if (aok && r1 == 0) r2 = remote_call(&c, set_addr, attr, (uint64_t)stk, 0, 0, 0, 0, &aok);
+                if (aok && r2 == 0) r3 = remote_call(&c, set_size, attr, kStack, 0, 0, 0, 0, &aok);
+                if (aok && r1 == 0 && r2 == 0 && r3 == 0) {
+                    attr_arg = attr;
+                    klog_printf("shvi: hooks: runtime thread stack: %#zx bytes of system flexible memory at %#llx\n",
+                                kStack, (unsigned long long)stk);
+                } else {
+                    klog_printf("shvi: hooks: thread attr setup failed (%lld %lld %lld); default stack\n",
+                                (long long)r1, (long long)r2, (long long)r3);
+                    remote_munmap(&c, stk, kStack);
+                }
+            }
+        }
+    }
     /* int scePthreadCreate(ScePthread *thr, const ScePthreadAttr *attr, void *(*entry)(void *), void *arg,
      *                      const char *name); arg = the control page, so the thread can read usleep_fn. */
     int ok = 0;
-    int64_t rc = remote_call(&c, create, handle_addr, 0, entry, ctrl_addr, name_addr, 0, &ok);
+    int64_t rc = remote_call(&c, create, handle_addr, attr_arg, entry, ctrl_addr, name_addr, 0, &ok);
     remote_end(&c);
     if (!ok || rc != 0) {
         klog_printf("shvi: hooks: scePthreadCreate -> ok %d, rc %lld\n", ok, (long long)rc);
@@ -631,6 +689,7 @@ shvi_hooks_install(pid_t pid, const shvi_mapped_image *m, const shvi_elf_image *
 
     /* ---- activate: swap the GOT slot and patch the call-site, now that reads are safe ---- */
     if (do_pad) {
+        st->pad_thunk = pad_thunk;
         if (shvi_target_write(pid, st->pad_slot, &pad_thunk, 8)) {
             /* Non-fatal, like TICK. A failed pad GOT swap must not take the tick and the runtime thread
              * down with it (e.g. a read-only RELRO page, or a transient at an early game stage). */

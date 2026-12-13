@@ -19,7 +19,7 @@ shvi_dlsym_game(pid_t pid, const char *sym) {
         "libkernel.so",   "libkernel_sys.so",
         "libc.sprx", "libSceLibcInternal.sprx", "libc.so",
         "libc++.sprx", "libc++abi.sprx",
-        "libScePad.sprx",
+        "libScePad.sprx", "libSceUserService.sprx",
         "libSceAgc.sprx", "libSceAgcDriver.sprx",
     };
     for (size_t i = 0; i < sizeof(mods) / sizeof(mods[0]); i++) {
