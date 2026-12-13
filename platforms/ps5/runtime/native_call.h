@@ -122,7 +122,7 @@ typedef struct shvi_ps5_native_row {
 #define SHVI_NATIVE_BOUND     1u
 #define SHVI_NATIVE_REFUSED   2u
 
-/* Call DISABLE_CONTROL_ACTION(group=0, control=ids[i], disableRelated=1) for each of the `n` control
+/* Call DISABLE_CONTROL_ACTION(group=0, control=ids[i], disableRelated=0) for each of the `n` control
  * ids, through handler `fn`. A NULL `fn`, or a NULL or empty `ids`, disables nothing. Returns the count
  * actually dispatched. This is the per-frame control block the menu issues while it owns input. */
 int shvi_vi_disable_controls(shvi_vi_handler fn, const int32_t* ids, int n);

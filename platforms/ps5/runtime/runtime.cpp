@@ -11,6 +11,9 @@
 #include "script_ps5.h"
 #include "gpu_overlay.h"
 #include "pad_map.h"
+#include "core/joaat.h"
+
+#include <chrono>
 
 #include <atomic>
 #include <cstdio>
@@ -39,28 +42,22 @@ namespace {
 const std::int32_t* g_blockIds = nullptr;
 int g_blockCount = 0;
 
-// The default control-action ids the menu blocks each frame while it owns input. These are the RAGE
-// control-manager indices for the overlapping actions. They cover the frontend nav/accept/cancel the menu
-// drives. They also cover aim/attack, so the player does not shoot or aim while navigating. The values are
-// the long-stable GTA control enum (GTA V / RDR2 / GTA Online). GTA VI is expected to inherit it for these
-// core actions. CONFIRM the numbering against the PS5 build before you trust it on console. A wrong id
-// disables the wrong action. That is harmless and reversible in story mode, but visible. The pad hook
-// already masks the raw pad buttons (SHVI_PAD_MENU_MASK). This is the control-manager backup. A mod can
-// override the set with shvi_ps5_runtime_set_block_controls.
+// The default control actions the menu blocks each frame while it owns input. GTA VI's
+// DISABLE_CONTROL_ACTION takes atStringHash("INPUT_...") of the rage::InputType name, not the GTA V integer
+// index (the scripts pass e.g. INPUT_MOVE_LR = 0x4D8FB4C1). The earlier list passed GTA V indices (24, 25,
+// 140, 188...), which the game looked up as hashes. This is the same set the Windows build blocks
+// (src/games/gta6/vi_ui_adapters.h kMenuControls). A mod can override it with
+// shvi_ps5_runtime_set_block_controls.
+#define SHVI_CTL(name) static_cast<std::int32_t>(shvi::Joaat(name))
 const std::int32_t kDefaultBlockControls[] = {
-    24,   // INPUT_ATTACK
-    25,   // INPUT_AIM
-    140,  // INPUT_MELEE_ATTACK_LIGHT (so a Square/press doesn't swing)
-    188,  // INPUT_FRONTEND_UP
-    189,  // INPUT_FRONTEND_DOWN
-    190,  // INPUT_FRONTEND_LEFT
-    191,  // INPUT_FRONTEND_RIGHT
-    201,  // INPUT_FRONTEND_ACCEPT
-    202,  // INPUT_FRONTEND_CANCEL
-    203,  // INPUT_FRONTEND_X
-    204,  // INPUT_FRONTEND_Y
+    SHVI_CTL("INPUT_FRONTEND_UP"),     SHVI_CTL("INPUT_FRONTEND_DOWN"),   SHVI_CTL("INPUT_FRONTEND_LEFT"),
+    SHVI_CTL("INPUT_FRONTEND_RIGHT"),  SHVI_CTL("INPUT_FRONTEND_ACCEPT"), SHVI_CTL("INPUT_FRONTEND_CANCEL"),
+    SHVI_CTL("INPUT_FRONTEND_RDOWN"),  SHVI_CTL("INPUT_FRONTEND_RRIGHT"), SHVI_CTL("INPUT_PHONE"),
+    SHVI_CTL("INPUT_CHARACTER_WHEEL"), SHVI_CTL("INPUT_SELECT_WEAPON_UNARMED"), SHVI_CTL("INPUT_ATTACK"),
+    SHVI_CTL("INPUT_AIM"),             SHVI_CTL("INPUT_MELEE_ATTACK"),
 };
 }  // namespace
+#undef SHVI_CTL
 extern "C" void shvi_ps5_runtime_set_block_controls(const std::int32_t* ids, int n) {
     g_blockIds = (ids && n > 0) ? ids : nullptr;
     g_blockCount = g_blockIds ? n : 0;
@@ -285,7 +282,7 @@ void GfxProbe() {
     auto* count = reinterpret_cast<volatile std::uint32_t*>(list + 32000);
     const std::uint32_t before = *count;
 
-    const std::uint64_t probeHash = shvi::sdk::EngineHash("_0x9F47B86CD5A28148");
+    const std::uint64_t probeHash = shvi::sdk::EngineHash("VI_DRAW_SPRITE_BY_KEY");
     const bool exists = g_gameNatives.Exists(probeHash);
     const std::uint64_t callsBefore = g_gameNatives.Calls();
     // the txd lookup the native uses, called directly: (txdHash64, nameHash32) -> texture*
@@ -386,6 +383,9 @@ namespace {
 void GpuOverlayTick() {
     static std::uint64_t ticks = 0;
     ++ticks;
+    // SHVI_GPU_MODE=0 builds (or a debugger write of 0 before it is set up): never set the overlay up, so no
+    // texture is cloned and nothing goes into the game's script-graphics list. The flip overlay draws instead.
+    if (shvi_ps5_gpu_mode == 0 && !g_gpuOverlay.Ready()) return;
     if (!g_gpuOverlay.Ready()) {
         shvi_ps5_control_page* ctrl = shvi_ps5_runtime_ctrl;
         if (!ctrl || ticks < g_gpuOverlayNextTry) return;
@@ -414,10 +414,45 @@ void GpuOverlayTick() {
 }  // namespace
 #endif
 
+#if defined(SHVI_PLATFORM_PS5)
+// Frame cost, logged every 600 frames (~20 s at 30 fps): how long the runtime holds the game's script thread
+// per frame (the mod's tick, its fibers, the overlay raster and push). This time is added to that game
+// script's update, so it is the first thing to check when the game feels slow with a mod loaded.
+namespace {
+std::uint64_t g_perfFrames = 0, g_perfSumUs = 0, g_perfMaxUs = 0, g_perfOver4ms = 0;
+void PerfLog() {
+    char line[200];
+    std::size_t n = 0;
+    auto put = [&](const char* t) { while (*t && n < sizeof line - 1) line[n++] = *t++; };
+    auto num = [&](std::uint64_t v) {
+        char d[24];
+        int k = 0;
+        do { d[k++] = static_cast<char>('0' + v % 10); v /= 10; } while (v && k < 24);
+        while (k && n < sizeof line - 1) line[n++] = d[--k];
+    };
+    put("perf: ");
+    num(g_perfFrames);
+    put(" frames, runtime per frame avg ");
+    num(g_perfFrames ? g_perfSumUs / g_perfFrames : 0);
+    put(" us, max ");
+    num(g_perfMaxUs);
+    put(" us, frames over 4 ms ");
+    num(g_perfOver4ms);
+    put(", overlay rasters ");
+    num(g_gpuOverlay.Rasters());
+    line[n] = 0;
+    LogLine(line);
+}
+}  // namespace
+#endif
+
 extern "C" void shvi_ps5_runtime_tick(std::uint64_t frame_id) {
     static std::atomic<bool> busy{false};
     if (!g_host || busy.exchange(true, std::memory_order_acquire)) return;
     if (frame_id != g_lastFrameId) {
+#if defined(SHVI_PLATFORM_PS5)
+        const auto t0 = std::chrono::steady_clock::now();
+#endif
         g_lastFrameId = frame_id;
         g_gameNatives.SetCallable(true);
         shvi_ps5_runtime_frame();
@@ -428,6 +463,18 @@ extern "C" void shvi_ps5_runtime_tick(std::uint64_t frame_id) {
         GpuOverlayTick();
 #endif
         g_gameNatives.SetCallable(false);
+#if defined(SHVI_PLATFORM_PS5)
+        const std::uint64_t us = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+        ++g_perfFrames;
+        g_perfSumUs += us;
+        if (us > g_perfMaxUs) g_perfMaxUs = us;
+        if (us > 4000) ++g_perfOver4ms;
+        if (g_perfFrames % 600 == 0) {
+            PerfLog();
+            g_perfFrames = g_perfSumUs = g_perfMaxUs = g_perfOver4ms = 0;
+        }
+#endif
     }
     busy.store(false, std::memory_order_release);
 }
@@ -493,8 +540,32 @@ static void shvi_ps5_overlay(void) {
     // the clean, flicker-free path. It also does half the compositing of drawing both. Fall back to every
     // buffer when the index is unresolved.
     int front_only = pr.flip_current_index ? 1 : 0;
+    // Draw once per presented frame, not once per poll. The thread polls every ~2 ms; drawing each time
+    // re-rasterized the menu ~500 times a second into GPU scan-out memory (read-modify-write blends over
+    // uncached memory), which took memory bandwidth and a CPU core from the game and stalled its asset
+    // streaming (low-detail world, scripts waiting on assets). A buffer already drawn this frame keeps
+    // what we drew; the next flip brings a fresh buffer and we draw it once. With no current-buffer index
+    // (every buffer is drawn), draw at most every 16 ms.
+    static std::uint32_t lastIndex = ~0u;
+    static std::uint64_t lastBuffer = 0, lastFrameObj = 0;
+    static std::uint32_t pollsSinceDraw = 0;
+    const std::uint32_t cur = raw.current < n ? raw.current : 0;
+    const std::uint64_t buf = n ? raw.buffers[cur] : 0;
+    std::shared_ptr<const shvi::draw::Frame> front = shvi::draw::List().Front();
+    const std::uint64_t frameObj = reinterpret_cast<std::uintptr_t>(front.get());
+    ++pollsSinceDraw;
+    if (front_only) {
+        if (cur == lastIndex && buf == lastBuffer) return;  // still the same image on screen: already drawn
+    } else if (pollsSinceDraw < 8 && frameObj == lastFrameObj) {
+        return;
+    }
+    if (front->empty()) {  // nothing to draw (menu closed, no status line): just note the buffer
+        lastIndex = cur, lastBuffer = buf, lastFrameObj = frameObj, pollsSinceDraw = 0;
+        return;
+    }
     int m = shvi_ps5_flip_plan(&raw, front_only, surf, 8);
     for (int i = 0; i < m; ++i) shvi_ps5_runtime_draw(&surf[i]);
+    lastIndex = cur, lastBuffer = buf, lastFrameObj = frameObj, pollsSinceDraw = 0;
 }
 #endif
 

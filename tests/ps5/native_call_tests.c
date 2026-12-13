@@ -88,7 +88,7 @@ static void test_disable_controls(void) {
     for (int i = 0; i < 5; ++i) {
         CHECK(g_block_group[i] == 0);      /* PLAYER_CONTROL group */
         CHECK(g_block_ctl[i] == ids[i]);   /* each requested control */
-        CHECK(g_block_related[i] == 1);    /* disableRelated */
+        CHECK(g_block_related[i] == 0);    /* disableRelated: false */
     }
     /* inert on NULL/empty */
     CHECK(shvi_vi_disable_controls(NULL, ids, 5) == 0);

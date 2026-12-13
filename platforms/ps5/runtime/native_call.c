@@ -230,7 +230,7 @@ int shvi_vi_disable_controls(shvi_vi_handler fn, const int32_t* ids, int n) {
         uint64_t argv[3];
         argv[0] = 0;                        /* control group PLAYER_CONTROL (0) */
         argv[1] = (uint64_t)(uint32_t)ids[i]; /* the control action id */
-        argv[2] = 1;                        /* disableRelated */
+        argv[2] = 0;                        /* disableRelated: false, as the Windows build (vi_ui_adapters.h) */
         shvi_vi_invoke(fn, argv, 3);
         ++done;
     }
