@@ -6,7 +6,7 @@
 #   host     cmake -S . -B build/host        (Linux/macOS clang or gcc; Windows MSVC)
 #            -> the PS5 unit tests and the runtime "dry run" on the desktop (ctest)
 cmake_minimum_required(VERSION 3.24)
-project(scripthook_vi_ps5 VERSION 0.3.1 LANGUAGES C CXX) # x-release-please-version
+project(scripthook_vi_ps5 VERSION 0.4.0 LANGUAGES C CXX) # x-release-please-version
 
 include(sdk/cmake/ShviModPs5.cmake)
 message(STATUS "ScriptHook VI PS5 ${PROJECT_VERSION}, platform ${SHVI_PLATFORM}, engine ${SHVI_ROOT}")
