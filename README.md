@@ -1,5 +1,7 @@
 # ScriptHook VI for PS5
 
+> **This fork:** fixes on top of v0.4.0 (engine v0.6.0 native names, GTA VI control hashes, flip-overlay redraw rate, hook-thunk registers) and a known streaming issue are described in [FIXES.md](FIXES.md).
+
 [![ci](https://github.com/modpapi/scripthook-vi-ps5/actions/workflows/ci.yml/badge.svg)](https://github.com/modpapi/scripthook-vi-ps5/actions/workflows/ci.yml)
 [![release](https://img.shields.io/github/v/release/modpapi/scripthook-vi-ps5)](https://github.com/modpapi/scripthook-vi-ps5/releases/latest)
 
