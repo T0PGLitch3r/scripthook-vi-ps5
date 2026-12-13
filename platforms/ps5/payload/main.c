@@ -412,11 +412,20 @@ run_map_image_retry(pid_t pid, int install_hooks, shvi_hooks_state *hk_out) {
 static int
 run_noptrace(pid_t pid) {
     shvi_install_record rec;
-    if (shvi_install_record_live(pid, STATE_PATH, &rec)) {
+    const int live = shvi_install_record_live(pid, STATE_PATH, &rec);
+    if (live == 1) {
         klog_printf("shvi: already running in this game (pid %d, %s, ctrl %#llx); nothing to do\n", pid, rec.mod,
                     (unsigned long long)rec.ctrl_addr);
         shvi_notify("ScriptHook VI is already running (%s). L1+R3 opens the mod menu. "
                     "To load a different mod, restart GTA VI - no PS5 reboot needed.", rec.mod);
+        return 0;
+    }
+    if (live == 2) {
+        klog_printf("shvi: already running in this game (pid %d, %s) but its pad hook was replaced since\n", pid,
+                    rec.mod);
+        shvi_notify("ScriptHook VI is already running (%s), but a payload sent after it (PoorDS4?) took over the "
+                    "controller hook, so L1+R3 may not work. Restart GTA VI and send PoorDS4 BEFORE ScriptHook VI.",
+                    rec.mod);
         return 0;
     }
 
@@ -448,6 +457,9 @@ run_noptrace(pid_t pid) {
         return 4;
     }
 
+    if (shvi_kcall_chained()) {
+        shvi_notify("ScriptHook VI: another controller payload (PoorDS4?) is active; loading on top of it");
+    }
     shvi_hooks_state hk;
     memset(&hk, 0, sizeof hk);
     int rc = run_map_image_retry(pid, 1, &hk);

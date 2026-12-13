@@ -57,6 +57,10 @@ int64_t shvi_kcall(uint64_t fn, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t 
 void shvi_kcall_shutdown(pid_t pid, uint64_t ctrl_addr, uint64_t pad_original_off);
 
 int shvi_kcall_active(void);       /* 1 while the stub is planted */
+int shvi_kcall_chained(void);      /* 1 when the stub chains through another payload's pad hook */
+
+/* 1 when `fn` is a ScriptHook VI pad thunk (its control page carries SHVI_PS5_CTRL_MAGIC). */
+int shvi_kcall_fn_is_shvi_pad_thunk(pid_t pid, uint64_t fn);
 uint64_t shvi_kcall_scratch(void); /* a 16 KiB RW page in the game for staging (0 if none) */
 uint64_t shvi_kcall_real_pad(void); /* the real scePadReadState the slot held before the stub */
 

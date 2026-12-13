@@ -54,12 +54,23 @@ static struct {
     uint64_t cave;    /* the stub */
     uint64_t mailbox;
     uint64_t scratch; /* a 16 KiB RW page mapped through the stub */
+    int foreign;      /* the slot held another payload's hook (e.g. PoorDS4); the stub chains through it */
     uint8_t cave_orig[KSTUB_SIZE];
 } g_k;
 
 int shvi_kcall_active(void) { return g_k.active; }
+int shvi_kcall_chained(void) { return g_k.active && g_k.foreign; }
 uint64_t shvi_kcall_scratch(void) { return g_k.scratch; }
 uint64_t shvi_kcall_real_pad(void) { return g_k.real; }
+
+static int kcall_plant(pid_t pid, uint64_t base, uint64_t slot, uint64_t real, int foreign);
+
+/* The page protection has `bits` (a negative result, an unmapped page, never does). */
+static int
+page_has(pid_t pid, uint64_t addr, int bits) {
+    int prot = kernel_get_vmem_protection(pid, (intptr_t)(addr & PAGE_MASK), 0x4000);
+    return prot >= 0 && (prot & bits) == bits;
+}
 
 static int
 game_rd(void *ctx, uint64_t addr, void *buf, size_t n) {
@@ -94,6 +105,25 @@ pad_slot_lookup(pid_t pid, int checked) {
 }
 
 uint64_t shvi_kcall_pad_slot(pid_t pid) { return pad_slot_lookup(pid, 1); }
+
+/* Does `fn` (what the pad slot holds) belong to ScriptHook VI? Its pad thunk loads the runtime's control-page
+ * pointer with `lea rax, [rip+rel32]` in its first instructions; follow it and check the page's magic. Any
+ * ScriptHook VI install (v14 included) has it; another payload's hook (PoorDS4's gateway) does not. */
+int
+shvi_kcall_fn_is_shvi_pad_thunk(pid_t pid, uint64_t fn) {
+    uint8_t code[32];
+    if (!fn || shvi_target_read(pid, fn, code, sizeof code)) return 0;
+    for (size_t i = 0; i + 7 <= sizeof code; ++i) {
+        if (code[i] != 0x48 || code[i + 1] != 0x8d || code[i + 2] != 0x05) continue; /* lea rax, [rip+d32] */
+        int32_t rel;
+        memcpy(&rel, code + i + 3, 4);
+        const uint64_t global = fn + i + 7 + (uint64_t)(int64_t)rel;
+        uint64_t ctrl = 0, magic = 0;
+        if (shvi_target_read(pid, global, &ctrl, 8) || !ctrl || shvi_target_read(pid, ctrl, &magic, 8)) return 0;
+        return magic == SHVI_PS5_CTRL_MAGIC;
+    }
+    return 0;
+}
 uint64_t shvi_kcall_pad_slot_unchecked(pid_t pid) { return pad_slot_lookup(pid, 0); }
 
 /* The first run of `need` bytes equal to `fill` in [start, start+len), 16-aligned; 0 if none. A run may
@@ -191,13 +221,28 @@ shvi_kcall_init(pid_t pid) {
                     "scePadReadState %#llx)\n",
                     (int)pid, (unsigned long long)base, (unsigned long long)raw, (unsigned long long)held,
                     (unsigned long long)lib);
-        if (readable && held && held != lib && (held < base || held - base >= SHVI_PS5_SWEEP_LIMIT)) {
+        uint64_t text = 0, text_len = 0;
+        if (find_region(pid, base, 0x80000004, 4, &text, &text_len)) text = text_len = 0;
+        const int outside = readable && held && held != lib && (held < text || held - text >= text_len);
+        if (outside && shvi_kcall_fn_is_shvi_pad_thunk(pid, held)) {
             klog_printf("shvi: kcall: the pad slot is already hooked (%#llx): ScriptHook VI still runs in this game\n",
                         (unsigned long long)held);
             return SHVI_KCALL_E_HOOKED;
         }
-        return SHVI_KCALL_E_PADSLOT;
+        if (!outside || !page_has(pid, held, 4)) {
+            return SHVI_KCALL_E_PADSLOT;
+        }
+        /* Another payload owns the slot (PoorDS4 redirects it to its DS4 bridge gateway). Chain through it:
+         * the stub, and later the pad hook, call what the slot holds, so that payload keeps working. */
+        klog_printf("shvi: kcall: pad slot %#llx is hooked by another payload (%#llx, e.g. PoorDS4); chaining "
+                    "through it\n", (unsigned long long)raw, (unsigned long long)held);
+        return kcall_plant(pid, base, raw, held, 1);
     }
+    return kcall_plant(pid, base, slot, real, 0);
+}
+
+static int
+kcall_plant(pid_t pid, uint64_t base, uint64_t slot, uint64_t real, int foreign) {
 
     uint64_t text = 0, text_len = 0, data = 0, data_len = 0;
     if (find_region(pid, base, 0x80000004, 4, &text, &text_len) ||
@@ -215,8 +260,7 @@ shvi_kcall_init(pid_t pid) {
     /* The mailbox: a zero run in the first 4 MiB of the writable region. */
     const uint64_t dscan = data_len < 0x400000 ? data_len : 0x400000;
     const uint64_t mailbox = find_cave(pid, data, dscan, 0x00, 0x80);
-    if (!cave || !(kernel_get_vmem_protection(pid, (intptr_t)(cave & PAGE_MASK), 0x4000) & 4) || !mailbox ||
-        !(kernel_get_vmem_protection(pid, (intptr_t)(mailbox & PAGE_MASK), 0x4000) & 2)) {
+    if (!cave || !page_has(pid, cave, 4) || !mailbox || !page_has(pid, mailbox, 2)) {
         klog_printf("shvi: kcall: no cave (%#llx) or mailbox (%#llx)\n", (unsigned long long)cave,
                     (unsigned long long)mailbox);
         return SHVI_KCALL_E_NOCAVE;
@@ -242,6 +286,7 @@ shvi_kcall_init(pid_t pid) {
     if (shvi_target_write(pid, slot, &cave, 8)) return SHVI_KCALL_E_SLOT;
 
     g_k.active = 1;
+    g_k.foreign = foreign;
     g_k.pid = pid;
     g_k.slot = slot;
     g_k.real = real;

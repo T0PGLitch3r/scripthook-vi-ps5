@@ -43,12 +43,16 @@ shvi_install_record_live(pid_t pid, const char *path, shvi_install_record *out) 
     size_t n = fread(&r, 1, sizeof r, f);
     fclose(f);
     if (n != sizeof r || r.magic != SHVI_STATE_MAGIC || r.size != sizeof r || r.pid != pid || !r.pad_slot ||
-        !r.pad_thunk) {
+        !r.pad_thunk || !r.ctrl_addr) {
         return 0;
     }
     if (r.game_base != shvi_game_base(pid)) return 0;
-    uint64_t slot = 0;
-    if (shvi_target_read(pid, r.pad_slot, &slot, 8) || slot != r.pad_thunk) return 0;
+    /* The same game process still has this install's control page: a restarted game has a new pid, and a
+     * rebooted console that reuses the pid has no such page at that address. */
+    uint64_t magic = 0;
+    if (shvi_target_read(pid, r.ctrl_addr, &magic, 8) || magic != SHVI_PS5_CTRL_MAGIC) return 0;
     if (out) *out = r;
+    uint64_t slot = 0;
+    if (shvi_target_read(pid, r.pad_slot, &slot, 8) || slot != r.pad_thunk) return 2; /* hook replaced since */
     return 1;
 }

@@ -39,7 +39,9 @@ typedef struct {
 int shvi_install_record_write(pid_t pid, const char *path, const shvi_hooks_state *hk, const shvi_mapped_image *m,
                               const char *modpath);
 
-/* 1 when this very game process still runs the install the record describes (fills *out), else 0. */
+/* For the install the record describes: 1 = this very game process still runs it, with the pad hook in place;
+ * 2 = it still runs, but something has since replaced its pad hook (another payload sent afterwards);
+ * 0 = not this game process (restarted, rebooted, no record). Fills *out for 1 and 2. */
 int shvi_install_record_live(pid_t pid, const char *path, shvi_install_record *out);
 
 #ifdef __cplusplus
