@@ -432,6 +432,11 @@ run_noptrace(pid_t pid) {
         if (attempt == 1) shvi_notify("ScriptHook VI: waiting for GTA VI to finish loading...");
         usleep(5u * 1000u * 1000u);
     }
+    if (krc == SHVI_KCALL_E_HOOKED) {
+        shvi_notify("ScriptHook VI is already running in this game (sent earlier, possibly by v14). L1+R3 opens "
+                    "the mod menu. To load again, fully close GTA VI (Options > Close Game) and start it again.");
+        return 0;
+    }
     if (krc == SHVI_KCALL_E_PADSLOT) {
         shvi_notify("shvi: controller hook point not found (-2); nothing was changed. If ScriptHook VI was already "
                     "sent in this game session it is still running (L1+R3). Otherwise restart GTA VI.");

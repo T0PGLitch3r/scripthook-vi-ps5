@@ -80,7 +80,7 @@ shvi_scanner *shvi_resolve_game(const shvi_ps5_native_row *rows, uint32_t n, uin
     /* the real validator: the slot must hold scePadReadState or a value inside game text */
     const shvi_ps5_target_ctx *v = io->vctx;
     uint64_t val = *(uint64_t *)g_slot;
-    int ok = val == v->pad_read_state || (val >= io->base && val - io->base < TEXT_LEN);
+    int ok = !v->pad_read_state || val == v->pad_read_state || (val >= io->base && val - io->base < TEXT_LEN);
     return (g_resolve_slot && ok) ? (shvi_scanner *)&g_hit : NULL;
 }
 const shvi_scan_hit *shvi_scanner_find(const shvi_scanner *s, const char *name) {
@@ -159,12 +159,13 @@ int main(void) {
     assert(!shvi_kcall_active() && ctrl[0x150 / 8] == (uint64_t)fake_pad && *(uint64_t *)g_slot == (uint64_t)fake_thunk);
     printf("shutdown (hooked) OK: pad_original -> real\n");
 
-    /* 6. re-send into the same hooked game: the slot holds the thunk, outside text -> -2, nothing changed */
+    /* 6. re-send into the same hooked game: the slot holds the thunk, outside text -> "already hooked",
+     *    nothing changed */
     uint8_t snap[0x100];
     memcpy(snap, (void *)(g_slot - 8), sizeof snap);
     rc = shvi_kcall_init(PID);
     printf("re-init on hooked game -> %d\n", rc);
-    assert(rc == SHVI_KCALL_E_PADSLOT && memcmp(snap, (void *)(g_slot - 8), sizeof snap) == 0);
+    assert(rc == SHVI_KCALL_E_HOOKED && memcmp(snap, (void *)(g_slot - 8), sizeof snap) == 0);
 
     /* 7. shutdown, plain path: nothing replaced the stub -> slot restored */
     *(uint64_t *)g_slot = (uint64_t)fake_pad;

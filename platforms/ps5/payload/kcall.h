@@ -35,9 +35,15 @@ extern "C" {
 #define SHVI_KCALL_E_SLOT      (-7) /* pointing the pad slot at the stub failed */
 #define SHVI_KCALL_E_SELFTEST  (-8) /* getpid through the stub did not return the game's pid */
 #define SHVI_KCALL_E_SCRATCH   (-9) /* mapping the scratch page through the stub failed */
+#define SHVI_KCALL_E_HOOKED   (-10) /* the pad slot is already redirected outside the game's code: a ScriptHook
+                                     * VI from an earlier send (any loader version) still runs in this game */
 
 /* The pad GOT slot address in the game, resolved and value-checked (0 if it does not resolve). */
 uint64_t shvi_kcall_pad_slot(pid_t pid);
+
+/* The same slot without the value check (what it holds is not compared with scePadReadState); 0 if even
+ * the address does not resolve. For telling "already hooked" from "not found". */
+uint64_t shvi_kcall_pad_slot_unchecked(pid_t pid);
 
 /* Plant the stub and self-test it. 0 on success; a SHVI_KCALL_E_* code otherwise (nothing left changed). */
 int shvi_kcall_init(pid_t pid);

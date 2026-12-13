@@ -66,14 +66,15 @@ game_rd(void *ctx, uint64_t addr, void *buf, size_t n) {
     return shvi_target_read(*(pid_t *)ctx, addr, buf, n);
 }
 
-uint64_t
-shvi_kcall_pad_slot(pid_t pid) {
+static uint64_t
+pad_slot_lookup(pid_t pid, int checked) {
     intptr_t base = kernel_dynlib_mapbase_addr(pid, 0);
     if (base <= 0) return 0;
     shvi_ps5_target_ctx vctx;
     vctx.base = (uint64_t)base;
     vctx.text_limit = SHVI_PS5_SWEEP_LIMIT;
-    vctx.pad_read_state = (uint64_t)remote_resolve(pid, "scePadReadState");
+    /* pad_read_state 0 turns the slot's value check off (targets_ps5.c pad_slot_ok) */
+    vctx.pad_read_state = checked ? (uint64_t)remote_resolve(pid, "scePadReadState") : 0;
     shvi_resolve_io io;
     memset(&io, 0, sizeof io);
     io.base = (uint64_t)base;
@@ -91,6 +92,9 @@ shvi_kcall_pad_slot(pid_t pid) {
     }
     return slot;
 }
+
+uint64_t shvi_kcall_pad_slot(pid_t pid) { return pad_slot_lookup(pid, 1); }
+uint64_t shvi_kcall_pad_slot_unchecked(pid_t pid) { return pad_slot_lookup(pid, 0); }
 
 /* The first run of `need` bytes equal to `fill` in [start, start+len), 16-aligned; 0 if none. A run may
  * cross the 64 KiB read chunks; an unreadable chunk breaks it. */
@@ -177,7 +181,21 @@ shvi_kcall_init(pid_t pid) {
     const uint64_t slot = shvi_kcall_pad_slot(pid);
     uint64_t real = 0;
     if (!slot || shvi_target_read(pid, slot, &real, 8) || !real) {
-        klog_printf("shvi: kcall: pad slot unresolved/unreadable\n");
+        /* Why? Look at the slot without the value check: redirected outside the game's code means a
+         * ScriptHook VI pad hook from an earlier send is still in place in this game process. */
+        const uint64_t raw = shvi_kcall_pad_slot_unchecked(pid);
+        uint64_t held = 0;
+        const int readable = raw && shvi_target_read(pid, raw, &held, 8) == 0;
+        const uint64_t lib = (uint64_t)remote_resolve(pid, "scePadReadState");
+        klog_printf("shvi: kcall: pad slot unresolved/unreadable (pid %d, base %#llx, slot %#llx holds %#llx, "
+                    "scePadReadState %#llx)\n",
+                    (int)pid, (unsigned long long)base, (unsigned long long)raw, (unsigned long long)held,
+                    (unsigned long long)lib);
+        if (readable && held && held != lib && (held < base || held - base >= SHVI_PS5_SWEEP_LIMIT)) {
+            klog_printf("shvi: kcall: the pad slot is already hooked (%#llx): ScriptHook VI still runs in this game\n",
+                        (unsigned long long)held);
+            return SHVI_KCALL_E_HOOKED;
+        }
         return SHVI_KCALL_E_PADSLOT;
     }
 
