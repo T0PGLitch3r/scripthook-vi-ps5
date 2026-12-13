@@ -382,8 +382,61 @@ volatile std::uint32_t shvi_ps5_gpu_mode = SHVI_GPU_MODE;
 // The GPU overlay, on the tick (a game script thread, during the script update): set it up once its inputs
 // exist (the loader's GPU memory, the resolved list/lock/lookup, a loaded template texture; retried every
 // ~5 s until then), then hand it each frame's published draw list.
+// Split screen (experimental): the mod requests a mode and the camera it set this frame; the tick queues
+// the compositor items right after the mod's frame, so both land in the same game frame.
+std::atomic<int> g_splitMode{0}, g_splitView{0}, g_splitSwap{0}, g_splitStatus{0};
+extern "C" void shvi_ps5_split_set(int mode, int view, int swapTiming) {
+    g_splitMode.store(mode, std::memory_order_relaxed);
+    g_splitView.store(view & 1, std::memory_order_relaxed);
+    g_splitSwap.store(swapTiming ? 1 : 0, std::memory_order_relaxed);
+}
+extern "C" int shvi_ps5_split_status(void) { return g_splitStatus.load(std::memory_order_relaxed); }
+
 namespace {
+void SplitTick() {
+    using namespace shvi::ps5::gpu;
+    static int prevView = 0, lastStatus = 0;
+    const int mode = g_splitMode.load(std::memory_order_relaxed);
+    const int view = g_splitView.load(std::memory_order_relaxed);
+    // "Swap timing": the game shows a camera change one frame late, so this frame renders last frame's view.
+    const int rendered = g_splitSwap.load(std::memory_order_relaxed) ? prevView : view;
+    prevView = view;
+    SplitFrame f;
+    f.mode = mode;
+    f.view = rendered;
+    shvi_ps5_control_page* ctrl = shvi_ps5_runtime_ctrl;
+    if (mode && ctrl) {
+        const shvi_ps5_game_profile& pr = ctrl->profile;
+        if (pr.flip_buffer_table && pr.flip_buffer_count && pr.flip_dims && pr.flip_current_index) {
+            f.count = *reinterpret_cast<volatile std::uint32_t*>(static_cast<std::uintptr_t>(pr.flip_buffer_count));
+            f.current = *reinterpret_cast<volatile std::uint32_t*>(static_cast<std::uintptr_t>(pr.flip_current_index));
+            const std::uint64_t wh = *reinterpret_cast<volatile std::uint64_t*>(static_cast<std::uintptr_t>(pr.flip_dims));
+            f.width = static_cast<std::uint32_t>(wh);
+            f.height = static_cast<std::uint32_t>(wh >> 32);
+            f.format = *reinterpret_cast<volatile std::uint32_t*>(
+                static_cast<std::uintptr_t>(pr.flip_dims + SHVI_PS5_FLIP_FORMAT_OFFSET));
+            const std::uint32_t n = f.count < 8 ? f.count : 8;
+            for (std::uint32_t i = 0; i < n; ++i)
+                f.buffers[i] = *reinterpret_cast<volatile std::uint64_t*>(
+                    static_cast<std::uintptr_t>(pr.flip_buffer_table + i * SHVI_PS5_FLIP_TABLE_STRIDE));
+        }
+    }
+    const int st = mode && !g_gpuOverlay.Ready() ? kSplitNoGpu : g_gpuOverlay.Split(f);
+    g_splitStatus.store(st, std::memory_order_relaxed);
+    if (st != lastStatus) {
+        lastStatus = st;
+        LogLine(st == kSplitRunning   ? "split: running"
+                : st == kSplitWaiting ? "split: waiting for the other camera's frame"
+                : st == kSplitNoGpu   ? "split: unavailable: the GPU overlay is not active (see gpu-overlay lines)"
+                : st == kSplitHdr     ? "split: unavailable on HDR output; turn HDR off in the PS5 settings"
+                : st == kSplitNoFlip  ? "split: unavailable: scan-out buffers not resolved"
+                : st == kSplitNoSource ? "split: no frame of the other camera found (try 'Swap view timing')"
+                                       : "split: off");
+    }
+}
+
 void GpuOverlayTick() {
+    SplitTick();
     static std::uint64_t ticks = 0;
     ++ticks;
     if (!g_gpuOverlay.Ready()) {

@@ -41,6 +41,11 @@ struct Line {
 }  // namespace
 
 void BuildTSharp(const std::uint32_t tmpl[8], std::uint64_t va, std::uint32_t w, std::uint32_t h, std::uint32_t out[8]) {
+    BuildTSharpEx(tmpl, va, w, h, kSwLinear, out);
+}
+
+void BuildTSharpEx(const std::uint32_t tmpl[8], std::uint64_t va, std::uint32_t w, std::uint32_t h, std::uint32_t swMode,
+                   std::uint32_t out[8]) {
     const std::uint32_t wm1 = w - 1, hm1 = h - 1;
     out[0] = static_cast<std::uint32_t>(va >> 8);                       // BASE_ADDRESS[39:8]
     out[1] = static_cast<std::uint32_t>((va >> 40) & 0xFF)              // BASE_ADDRESS_HI
@@ -51,7 +56,7 @@ void BuildTSharp(const std::uint32_t tmpl[8], std::uint64_t va, std::uint32_t w,
              | (tmpl[2] & 0x80000000u);                                 // RESOURCE_LEVEL as the game sets it
     out[3] = 0xFACu                                                     // DST_SEL X, Y, Z, W
              | (0u << 12) | (0u << 16)                                  // BASE_LEVEL 0, LAST_LEVEL 0
-             | (0u << 20)                                               // SW_MODE: linear
+             | ((swMode & 0x1Fu) << 20)                                 // SW_MODE
              | (9u << 28);                                              // TYPE: 2D
     out[4] = 0;                                                         // depth 1, array 1
     out[5] = tmpl[5] & 0xFFFFFF00u;                                     // the game's tail bits, no mip fields
@@ -165,6 +170,7 @@ bool Overlay::Init(const Env& env) {
     }
     std::uint32_t tw[8];
     std::memcpy(tw, reinterpret_cast<const void*>(tmplT), sizeof tw);
+    std::memcpy(tmplTs_, tw, sizeof tw);
     texH_ = TexHeightFor(env.gpuMemSize);
     texBytes_ = std::uint64_t(kTexW) * texH_ * 4;
     for (int i = 0; i < 2; ++i) {
@@ -263,6 +269,109 @@ bool Overlay::Tick(const draw::Frame& frame) {
         hash_ = h;
     }
     return Push();
+}
+
+NRect SplitHalf(int mode, int view) {
+    const bool second = view != 0;
+    if (mode == kSplitHorizontal) return second ? NRect{0.0f, 0.5f, 1.0f, 1.0f} : NRect{0.0f, 0.0f, 1.0f, 0.5f};
+    return second ? NRect{0.5f, 0.0f, 1.0f, 1.0f} : NRect{0.0f, 0.0f, 0.5f, 1.0f};
+}
+
+std::uint32_t MarkerRgba(int view) { return view == 0 ? 0x300000FFu : 0x000030FFu; }
+
+int ReadMarker(const volatile std::uint8_t* px) {
+    // Pixel (0, 0) is the first 4 bytes of a SW_64KB_R_X surface (every coordinate bit is zero). Two more
+    // pixels of the same micro-block are checked too, and all must agree: the marker is 16x16 pixels.
+    int got = 0;
+    for (int i = 0; i < 3; ++i) {
+        const int r = px[i * 4 + 0], g = px[i * 4 + 1], b = px[i * 4 + 2];
+        int m = 0;
+        if (r >= 24 && r <= 96 && g < 14 && b < 14) m = 1;
+        else if (b >= 24 && b <= 96 && g < 14 && r < 14) m = 2;
+        if (m == 0 || (got && m != got)) return 0;
+        got = m;
+    }
+    return got;
+}
+
+int Overlay::Split(const SplitFrame& f) {
+    if (f.mode != kSplitVertical && f.mode != kSplitHorizontal) {
+        splitMisses_ = 0;
+        splitSrc_ = -1;
+        return kSplitOff;
+    }
+    if (!ready_) return kSplitNoGpu;
+    if (f.format != 28u) return kSplitHdr;
+    if (f.count < 1 || f.count > 8 || f.current >= f.count || f.width < 64 || f.height < 64 || f.width > 7680 ||
+        f.height > 4320)
+        return kSplitNoFlip;
+
+    // Texture objects over the scan-out buffers (rebuilt only when a buffer or the size changes).
+    if (f.width != scanW_ || f.height != scanH_) {
+        for (auto& v : scanVa_) v = 0;
+        scanW_ = f.width, scanH_ = f.height;
+    }
+    for (std::uint32_t i = 0; i < f.count; ++i) {
+        const std::uint64_t va = f.buffers[i];
+        if (!va || va == scanVa_[i]) continue;
+        const std::uintptr_t ts = env_.gpuMem + 0x1000 + 0x20 * static_cast<std::uintptr_t>(i);
+        scanObj_[i] = env_.gpuMem + 0x2000 + 0x80 * static_cast<std::uintptr_t>(i);
+        std::uint32_t t[8];
+        BuildTSharpEx(tmplTs_, va, f.width, f.height, kSw64KbRX, t);
+        std::memcpy(reinterpret_cast<void*>(ts), t, sizeof t);
+        auto* o = reinterpret_cast<std::uint8_t*>(scanObj_[i]);
+        std::memcpy(o, reinterpret_cast<const void*>(tmpl_), 0x80);
+        PatchTexture(o, scanObj_[i], va, ts, f.width, f.height);
+        scanVa_[i] = va;
+        Log(Line().S("split: scan-out buffer texture ").X(scanObj_[i]).S(" -> ").X(va).C());
+    }
+
+    // The newest buffer that carries the other camera's marker (on screen first, then older ones).
+    const int other = (f.view & 1) ^ 1;
+    splitSrc_ = -1;
+    for (std::uint32_t k = 0; k < f.count; ++k) {
+        const std::uint32_t idx = (f.current + f.count - k) % f.count;
+        if (!f.buffers[idx] || f.buffers[idx] != scanVa_[idx]) continue;
+        if (ReadMarker(reinterpret_cast<const volatile std::uint8_t*>(static_cast<std::uintptr_t>(f.buffers[idx]))) ==
+            other + 1) {
+            splitSrc_ = static_cast<int>(idx);
+            break;
+        }
+    }
+
+    const NRect h = SplitHalf(f.mode, other);
+    const float mw = 16.0f / static_cast<float>(f.width), mh = 16.0f / static_cast<float>(f.height);
+    void* lock = reinterpret_cast<void*>(env_.lock);
+    env_.acquire(lock);
+    const std::int32_t idx = *reinterpret_cast<volatile const std::int32_t*>(env_.listIndex);
+    bool pushed = false;
+    if (idx == 0 || idx == 1) {
+        auto* buf = reinterpret_cast<std::uint8_t*>(env_.list + std::uintptr_t(idx) * kBufferStride);
+        auto* count = reinterpret_cast<volatile std::uint32_t*>(buf + kCountOffset);
+        std::uint32_t n = *count;
+        if (n + 3 <= kMaxItems) {
+            if (splitSrc_ >= 0)  // the other player's half, from their last frame
+                WriteItem(buf + std::size_t(n++) * kItemBytes, scanObj_[splitSrc_], h.x1, h.y1, h.x2, h.y2, 0xFFFFFFFFu,
+                          h.x1, h.y1, h.x2, h.y2);
+            // this frame's camera, read back when this buffer becomes a source
+            WriteItem(buf + std::size_t(n++) * kItemBytes, 0, 0.0f, 0.0f, mw, mh, MarkerRgba(f.view & 1), 0, 0, 1, 1);
+            // the divider
+            const float dx = 3.0f / static_cast<float>(f.width), dy = 3.0f / static_cast<float>(f.height);
+            if (f.mode == kSplitVertical)
+                WriteItem(buf + std::size_t(n++) * kItemBytes, 0, 0.5f - dx, 0.0f, 0.5f + dx, 1.0f, 0x000000FFu, 0, 0, 1, 1);
+            else
+                WriteItem(buf + std::size_t(n++) * kItemBytes, 0, 0.0f, 0.5f - dy, 1.0f, 0.5f + dy, 0x000000FFu, 0, 0, 1, 1);
+            *count = n;
+            pushed = true;
+        }
+    }
+    env_.release(lock);
+    if (!pushed) ++drops_;
+    if (splitSrc_ >= 0) {
+        splitMisses_ = 0;
+        return kSplitRunning;
+    }
+    return ++splitMisses_ > 90 ? kSplitNoSource : kSplitWaiting;
 }
 
 }  // namespace shvi::ps5::gpu

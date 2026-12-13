@@ -49,6 +49,38 @@ inline constexpr std::uint32_t kGfx10Rgba8Unorm = 56;    // IMG_FORMAT 8_8_8_8_U
 // GFX10 image descriptor (T#) for a linear 2D R8G8B8A8_UNORM texture at `va`, w x h, one level. Dwords 4..7
 // come from a live game descriptor `tmpl` (no metadata/compression is kept).
 void BuildTSharp(const std::uint32_t tmpl[8], std::uint64_t va, std::uint32_t w, std::uint32_t h, std::uint32_t out[8]);
+// The same with an explicit GFX10 swizzle mode (AddrSwizzleMode numbering: 0 linear, 5 SW_4KB_S as the
+// game's own textures, 27 SW_64KB_R_X as the scan-out buffers).
+inline constexpr std::uint32_t kSwLinear = 0, kSw64KbRX = 27;
+void BuildTSharpEx(const std::uint32_t tmpl[8], std::uint64_t va, std::uint32_t w, std::uint32_t h, std::uint32_t swMode,
+                   std::uint32_t out[8]);
+
+// ---- Split screen (experimental) ------------------------------------------------------------------------
+// The game renders one camera per frame. The mod alternates the camera between the two players every frame;
+// each frame the game's renderer also draws, after the HUD, a sprite that samples the other half of the
+// screen from the newest scan-out buffer rendered with the OTHER camera. That buffer is recognised by a
+// small dark marker the previous frames drew in the top-left corner (view 0: dark red, view 1: dark blue).
+// SDR output only (scan-out R8G8B8A8); each half refreshes at half the game's frame rate.
+enum SplitMode : int { kSplitNone = 0, kSplitVertical = 1, kSplitHorizontal = 2 };
+enum SplitStatus : int {
+    kSplitOff = 0, kSplitRunning = 1, kSplitWaiting = 2,
+    kSplitNoGpu = -1,     // the GPU overlay is not available (no GPU memory / unresolved list)
+    kSplitHdr = -2,       // the output is HDR10 (10-bit scan-out): not supported
+    kSplitNoFlip = -3,    // the scan-out buffers are unresolved or invalid
+    kSplitNoSource = -4,  // no frame of the other camera was found for a while
+};
+struct SplitFrame {
+    int mode = kSplitNone;
+    int view = 0;  // the camera this frame renders: 0 = P1, 1 = P2
+    std::uint32_t width = 0, height = 0, format = 0, count = 0, current = 0;
+    std::uint64_t buffers[8] = {};
+};
+struct NRect { float x1, y1, x2, y2; };
+// The half of the screen that belongs to `view` (normalised).
+NRect SplitHalf(int mode, int view);
+// 0xRRGGBBAA of the marker for `view`; and which view a scan-out pixel's bytes (R, G, B, A) carry: 0 = none.
+std::uint32_t MarkerRgba(int view);
+int ReadMarker(const volatile std::uint8_t* px);  // 1 = view 0, 2 = view 1
 
 // Patch a copy of a live 0x80-byte texture object (`obj`, at address `self`) to describe our texture.
 void PatchTexture(std::uint8_t obj[0x80], std::uint64_t self, std::uint64_t pixels, std::uint64_t tsharp,
@@ -113,6 +145,12 @@ public:
     std::uint64_t Drops() const { return drops_; }
     std::uintptr_t Texture(int i) const { return obj_[i & 1]; }
 
+    // Split screen, per tick, before Tick(): queue the other half's copy, the view marker and a divider.
+    // Returns a SplitStatus.
+    int Split(const SplitFrame& f);
+    int SplitSource() const { return splitSrc_; }
+    std::uintptr_t ScanTexture(int i) const { return scanObj_[i & 7]; }
+
 private:
     void Log(const char* s) const {
         if (env_.log) env_.log(s);
@@ -130,6 +168,13 @@ private:
     std::uint64_t hash_ = 0;
     float x1_ = 0, y1_ = 0, x2_ = 0, y2_ = 0, u2_ = 0, v2_ = 0;  // the current texture's quad and UVs
     std::uint64_t rasters_ = 0, pushes_ = 0, drops_ = 0;
+    // Split screen: a texture object + descriptor per scan-out buffer (header page +0x2000 / +0x1000).
+    std::uint32_t tmplTs_[8] = {};
+    std::uintptr_t scanObj_[8] = {};
+    std::uint64_t scanVa_[8] = {};
+    std::uint32_t scanW_ = 0, scanH_ = 0;
+    int splitSrc_ = -1;
+    std::uint32_t splitMisses_ = 0;
 };
 
 }  // namespace shvi::ps5::gpu
