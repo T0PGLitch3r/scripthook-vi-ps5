@@ -95,9 +95,20 @@ __asm__(
     "    sub  $8, %rsp\n"                         // compensate the extra return address of the call below
     "    call *shvi_ps5_scriptcall_tramp(%rip)\n" // run the original script_call; rax = its result
     "    add  $8, %rsp\n"                         // undo the compensation
-    "    push %rax\n"                             // save the result (and 16-align for the call)
+    // Keep every register a result can come back in (rax:rdx, xmm0:xmm1), not just rax: the C++ tick below
+    // is free to clobber all of them, and a caller that reads rdx or xmm0 would see our values.
+    // rsp%16 == 8 here; 56 bytes makes it 16-aligned for the call.
+    "    sub  $56, %rsp\n"
+    "    mov  %rax, 0(%rsp)\n"
+    "    mov  %rdx, 8(%rsp)\n"
+    "    movdqu %xmm0, 16(%rsp)\n"
+    "    movdqu %xmm1, 32(%rsp)\n"
     "    call shvi_ps5_tick_enter\n"              // tick once this frame, on this game script thread
-    "    pop  %rax\n"                             // restore the result
+    "    movdqu 32(%rsp), %xmm1\n"
+    "    movdqu 16(%rsp), %xmm0\n"
+    "    mov  8(%rsp), %rdx\n"
+    "    mov  0(%rsp), %rax\n"
+    "    add  $56, %rsp\n"
     "    ret\n"                                   // return to script_call's caller
     ".size shvi_ps5_scriptcall_thunk, .-shvi_ps5_scriptcall_thunk\n");
 #endif  // SHVI_PLATFORM_PS5
@@ -167,9 +178,23 @@ __asm__(
     ".globl shvi_ps5_link_thunk\n"
     ".type shvi_ps5_link_thunk,@function\n"
     "shvi_ps5_link_thunk:\n"
-    "    push %rdi\n"                          // save the program (entry rsp%16==8 -> 0)
+    // Save every integer argument register, not only rdi: the recorder is C++ and clobbers rsi..r9, and the
+    // patcher must get exactly what the game passed. 6 pushes keep rsp%16 == 8; sub 8 aligns the call.
+    "    push %rdi\n"
+    "    push %rsi\n"
+    "    push %rdx\n"
+    "    push %rcx\n"
+    "    push %r8\n"
+    "    push %r9\n"
+    "    sub  $8, %rsp\n"
     "    call shvi_ps5_record_program\n"       // record_program(rdi = program); aligned
-    "    pop  %rdi\n"                          // restore the program for the original
+    "    add  $8, %rsp\n"
+    "    pop  %r9\n"
+    "    pop  %r8\n"
+    "    pop  %rcx\n"
+    "    pop  %rdx\n"
+    "    pop  %rsi\n"
+    "    pop  %rdi\n"                          // the program (and the rest) for the original
     "    sub  $8, %rsp\n"                      // compensate the trampoline call's return address
     "    call *shvi_ps5_link_tramp(%rip)\n"    // run the original patcher(program)
     "    add  $8, %rsp\n"
