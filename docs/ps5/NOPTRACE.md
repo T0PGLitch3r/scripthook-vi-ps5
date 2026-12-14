@@ -45,6 +45,25 @@ identical. v15 adds:
 
 Restarting GTA VI is still needed to load a *different* mod; a PS5 reboot never is.
 
+## v15.1 and v15.2: other hooks on the pad slot
+
+The PoorDS4 payload (PS4 DualShock 4 support) redirects the game's `scePad*` GOT slots to its own gateway.
+With PoorDS4 loaded, the pad slot already points outside game text, so v15.0 failed with `-2`.
+
+- **v15.1** treats any slot outside game text as "already hooked" and logs the slot details on `-2`.
+  That wrongly reported "already running" for PoorDS4's gateway.
+- **v15.2** tells the two apart. `shvi_kcall_fn_is_shvi_pad_thunk` follows the thunk's `lea` to its
+  control-page global and checks the ScriptHook control-page magic. Only ScriptHook's own thunk counts
+  as "already running" (`-10`, or install-record state 2 when the thunk was replaced after install).
+  Any other hook is chained: the stub is planted with the foreign target as its "real" function, so the
+  game's reads still reach PoorDS4. After the install, the pad hook's `pad_original` (control page
+  +0x150) is the foreign gateway, so ScriptHook's pad thunk calls through PoorDS4 to libScePad.
+- "Outside text" is judged against the game's real text region, not a fixed sweep window.
+- Page protection is read with a helper that treats a failed query as "not executable".
+
+`tests/noptrace/run.sh` covers the foreign-hook chain: the game's reads keep reaching the fake gateway,
+and `pad_original` ends as the gateway.
+
 ## Tests
 
 `platforms/ps5/tests/noptrace/run.sh` (Linux x86-64, gcc): runs the real `kcall.c` against a fake game

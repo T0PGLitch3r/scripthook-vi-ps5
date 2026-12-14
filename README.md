@@ -16,8 +16,82 @@ Story mode only. Stay offline. Keep the console off PSN. You need your own legal
 | **modpapi/scripthook-vi-ps5** (this one) | The PS5 runtime, the loader payload, their tests, and the PS5 releases |
 | [modpapi/shvi](https://github.com/modpapi/shvi) | `shvi`, the command line that installs, builds and deploys for PC and PS5 ([shvi.lol](https://shvi.lol)) |
 
+## This fork: loader v15.2
+
+This is T0PGLitch3r's fork of [modpapi/scripthook-vi-ps5](https://github.com/modpapi/scripthook-vi-ps5). It
+adds a loader that never needs the PS5 rebooted and works alongside the PoorDS4 controller payload.
+
+| What | Where |
+|---|---|
+| **Loader v15.2** (`ScriptHookVI_v15.2.elf`) | [Releases](https://github.com/T0PGLitch3r/scripthook-vi-ps5/releases/tag/loader-v15.2) |
+| How it works, v14 to v15.2 | [docs/ps5/NOPTRACE.md](docs/ps5/NOPTRACE.md) |
+| What I did to get it running | [below](#how-i-got-it-working-on-my-ps5) |
+
+Changes over upstream v0.4.0:
+
+- **No ptrace.** The loader talks to the game through a small stub on the game's controller-read call
+  ("kcall") instead of attaching with ptrace.
+- **No reboots.** Sending the loader again into a game that already has ScriptHook says it's already
+  running instead of failing with `-2`. Restarting GTA VI and sending it again just works.
+- **Waits while the game loads.** If the game isn't ready yet, the loader retries every 5 seconds for up to
+  a minute instead of failing.
+- **Works with PoorDS4.** PoorDS4 hooks the same controller-read call to make a PS4 DualShock 4 work. v15.2
+  recognises that hook and chains through it, so both work together.
+- **Second controller support.** `libSceUserService` is in the loader's library list, so mods can find
+  controller 2 (needed by the 2-player co-op mod).
+- **Logs.** Every loader message also goes to `/data/shvi/loader.log`.
+- **Runtime.** The mod menu no longer flickers on the GPU overlay. There's also an experimental split-screen
+  compositor for the 2-player co-op mod.
+
+## How I got it working on my PS5
+
+My setup:
+
+- A jailbroken PS5 running **nexHEN**. I send payloads from the nexHEN payload list.
+- GTA VI on the internal drive, played in story mode, offline.
+- A **PS4 DualShock 4** controller, which needs the **PoorDS4** payload (`poords4.elf`).
+
+What went wrong, and what I did about each:
+
+1. **The loader attached with ptrace.** I built my own version without ptrace: v14
+   (`ScriptHookVI_v14.elf`). It ran the trainer, but only once per PS5 boot.
+2. **I had to reboot the PS5 every time.** Sending v14 a second time, or after restarting the game, failed
+   with `ptrace-free loader could not start (-2)`. v15 turned v14 back into source code. It now keeps a
+   record of each install (`/data/shvi/state.bin`), so it recognises a game it already hooked, and it waits
+   for the game to finish loading.
+3. **PoorDS4 and ScriptHook fought over the controller.** Both redirect the game's controller-read call. With
+   PoorDS4 loaded, v15.0 still failed with `-2`, and v15.1 wrongly reported "already running". v15.2
+   identifies ScriptHook's own hook by its control page, and chains through any other hook (PoorDS4's)
+   instead of refusing.
+4. **2-player needed controller 2.** I added `libSceUserService` to the loader so mods can see the second
+   user's controller.
+
+The order I use now:
+
+1. Send **PoorDS4** from the nexHEN payload list (only needed for a PS4 controller).
+2. Put one mod image in `/data/shvi/mods/` over FTP, for example `trainer.elf` or the co-op mod `coop2p.elf`.
+   Keep only one `.elf` there.
+3. Start **GTA VI** in story mode, offline.
+4. Send **`ScriptHookVI_v15.2.elf`**. If the game is still loading, the loader waits for it.
+5. **L1+R3** opens the mod menu.
+
+Restarting GTA VI? Just send the loader again, with no reboot needed. Restarting the game is still needed to
+switch to a *different* mod.
+
+If something goes wrong:
+
+| Message | Meaning |
+|---|---|
+| "ScriptHook VI is already running in this game ..." | It's already installed in this game, even if an older loader like v14 installed it. L1+R3 opens the menu. Nothing was changed. |
+| "waiting for GTA VI to finish loading" | Normal right after the game starts. It retries for about a minute. |
+| "controller hook point not found (-2)" | The loader couldn't find the game's controller-read call. Nothing was changed. Restart GTA VI and send it again. If it keeps happening, check `/data/shvi/loader.log`. |
+
+Logs: the loader writes `/data/shvi/loader.log`, and the mod and runtime write `/data/shvi/shvi.log`.
+
 ## Contents
 
+- [This fork: loader v15.2](#this-fork-loader-v152)
+- [How I got it working on my PS5](#how-i-got-it-working-on-my-ps5)
 - [Install](#install) (players)
 - [Write a PS5 mod](#write-a-ps5-mod) (mod authors, with the `shvi` CLI or plain CMake)
 - [Build from source](#build-from-source)
