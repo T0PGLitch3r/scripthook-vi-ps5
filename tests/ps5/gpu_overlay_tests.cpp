@@ -218,23 +218,90 @@ void TestOverlayFlow() {
     // the texture holds the panel colour where the panel is (straight alpha, ~0xE0)
     const auto* px = reinterpret_cast<const std::uint32_t*>(Get<std::uint64_t>(obj0, 0x18));
     CHECK((px[kTexW * 20 + 20] >> 24) >= 0xDF && (px[kTexW * 20 + 20] & 0xFF) == 0x10);
-    // same frame: no new raster, one more item; changed frame: raster into the other texture
-    CHECK(o.Tick(menu) && count() == 2 && o.Rasters() == 1);
+    // same frame, same list buffer (two script updates in one rendered frame): no new raster, and our item
+    // is overwritten in place, never stacked (a second translucent quad showed old + new menus at once)
+    CHECK(o.Tick(menu) && count() == 1 && o.Rasters() == 1 && o.Replaced() == 1);
+    // changed frame: raster into the other texture (never pushed yet, so free), still one item
     menu[1].text = "Trainer!";
-    CHECK(o.Tick(menu) && count() == 3 && o.Rasters() == 2);
-    CHECK(Get<std::uint64_t>(buf + 2 * kItemBytes, 0) == o.Texture(1));
+    CHECK(o.Tick(menu) && count() == 1 && o.Rasters() == 2);
+    CHECK(Get<std::uint64_t>(buf, 0) == o.Texture(1));
+    // the game's own items before ours stay; ours is found among them
+    {
+        std::uint8_t* other = buf;  // put a game item in front, ours after it
+        std::uint8_t ours[kItemBytes];
+        std::memcpy(ours, other, kItemBytes);
+        WriteItem(other, 0x1234, 0, 0, 1, 1, 0xFFFFFFFFu, 0, 0, 1, 1);
+        std::memcpy(other + kItemBytes, ours, kItemBytes);
+        std::uint32_t two = 2;
+        std::memcpy(buf + kCountOffset, &two, 4);
+        CHECK(o.Tick(menu) && count() == 2 && Get<std::uint64_t>(buf, 0) == 0x1234 &&
+              Get<std::uint64_t>(buf + kItemBytes, 0) == o.Texture(1));
+    }
     // an empty frame queues nothing; the other buffer index is honoured; a full list drops
-    CHECK(!o.Tick({}) && count() == 3);
+    CHECK(!o.Tick({}) && count() == 2);
     f.index = 0;
     CHECK(o.Tick(menu) && Get<std::uint32_t>(f.list.data(), kCountOffset) == 1);
+    std::memset(f.list.data(), 0, kItemBytes);  // the game drew and recycled this buffer
     std::uint32_t full = kMaxItems;
     std::memcpy(f.list.data() + kCountOffset, &full, 4);
     CHECK(!o.Tick(menu) && o.Drops() == 1);
     f.index = 7;  // garbage index: refused, nothing written
     CHECK(!o.Tick(menu) && o.Drops() == 2);
-    CHECK(g_acq == g_rel && g_acq == 6);  // every push attempt locked and unlocked once (not the empty frame)
+    CHECK(g_acq == g_rel && g_acq == 7);  // every push attempt locked and unlocked once (not the empty frame)
     g_fake = nullptr;
 }
+// A texture an in-flight frame may still sample is never redrawn: fast menu changes wait (showing the
+// current texture) until the other texture's last push is kReuseTicks old.
+void TestRasterReuse() {
+    Fake f;
+    g_fake = &f;
+    g_acq = g_rel = 0;
+    f.gpu.resize(kBlockBytes + 0x10000);
+    f.list.resize(2 * kBufferStride);
+    std::memcpy(f.tsharp, kGameBc1, sizeof f.tsharp);
+    const std::uint64_t tp = reinterpret_cast<std::uintptr_t>(f.tsharp);
+    std::memcpy(f.tmpl + 0x78, &tp, 8);
+    Env env;
+    env.gpuMem = (reinterpret_cast<std::uintptr_t>(f.gpu.data()) + 0xFFFF) & ~std::uintptr_t(0xFFFF);
+    env.gpuMemSize = kBlockBytes;
+    env.list = reinterpret_cast<std::uintptr_t>(f.list.data());
+    env.listIndex = reinterpret_cast<std::uintptr_t>(&f.index);
+    env.lock = reinterpret_cast<std::uintptr_t>(&f.lock);
+    env.acquire = &Acquire;
+    env.release = &Release;
+    env.lookup = &Lookup;
+    env.log = &Log;
+    Overlay o;
+    CHECK(o.Init(env));
+    auto frameN = [](int n) {
+        char t[16];
+        std::snprintf(t, sizeof t, "Item %d", n);
+        return shvi::draw::Frame{R(0.6f, 0.2f, 0.3f, 0.5f, 0x101820E0), T(t, 0.62f, 0.22f, 0.5f, 0xFFFFFFFF)};
+    };
+    auto shown = [&] { return Get<std::uint64_t>(f.list.data() + std::size_t(f.index) * kBufferStride, 0); };
+    // The game alternates list buffers every frame and resets the one it is about to fill.
+    int tick = 0;
+    auto step = [&](const shvi::draw::Frame& fr) {
+        f.index = tick++ & 1;
+        std::uint8_t* b = f.list.data() + std::size_t(f.index) * kBufferStride;
+        std::memset(b, 0, kItemBytes);
+        std::uint32_t z = 0;
+        std::memcpy(b + kCountOffset, &z, 4);
+        return o.Tick(fr);
+    };
+    CHECK(step(frameN(1)) && shown() == o.Texture(0));  // tick 1: tex0
+    CHECK(step(frameN(2)) && shown() == o.Texture(1));  // tick 2: tex1 (never pushed: free)
+    // tick 3: a third menu state at once: tex0 was pushed at tick 1 (2 ticks ago): deferred, tex1 stays
+    CHECK(step(frameN(3)) && shown() == o.Texture(1) && o.Deferred() == 1 && o.Rasters() == 2);
+    CHECK(step(frameN(3)) && shown() == o.Texture(1) && o.Rasters() == 2);  // tick 4: still waiting
+    CHECK(step(frameN(3)) && shown() == o.Texture(0) && o.Rasters() == 3);  // tick 5: tex0 4 ticks old: drawn
+    // every tick showed exactly one item: no frame without the menu (that would flicker too)
+    CHECK(step(frameN(3)) && shown() == o.Texture(0) && o.Rasters() == 3);
+    CHECK(g_acq == g_rel);
+    g_acq = g_rel = 0;
+    g_fake = nullptr;
+}
+
 // ---- split screen ----
 void TestSplitHelpers() {
     const NRect l = SplitHalf(kSplitVertical, 0), r = SplitHalf(kSplitVertical, 1);
@@ -362,6 +429,7 @@ void TestSplitFlow() {
 }  // namespace
 
 int main() {
+    TestRasterReuse();
     TestSplitHelpers();
     TestSplitFlow();
     TestTSharp();

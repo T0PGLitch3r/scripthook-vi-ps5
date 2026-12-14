@@ -143,6 +143,10 @@ public:
     std::uint64_t Rasters() const { return rasters_; }
     std::uint64_t Pushes() const { return pushes_; }
     std::uint64_t Drops() const { return drops_; }
+    std::uint64_t Replaced() const { return replaced_; }  // pushes that overwrote our item in the same buffer
+    std::uint64_t Deferred() const { return deferred_; }  // re-rasters postponed while a texture was in flight
+    // Ticks before a texture pushed last can be redrawn (the frames that sample it have been drawn).
+    static constexpr std::uint64_t kReuseTicks = 4;
     std::uintptr_t Texture(int i) const { return obj_[i & 1]; }
 
     // Split screen, per tick, before Tick(): queue the other half's copy, the view marker and a divider.
@@ -155,7 +159,8 @@ private:
     void Log(const char* s) const {
         if (env_.log) env_.log(s);
     }
-    bool Raster(const draw::Frame& frame);
+    enum { kRasterEmpty = 0, kRasterDone = 1, kRasterDeferred = 2 };
+    int Raster(const draw::Frame& frame);
     bool Push();
 
     Env env_{};
@@ -167,7 +172,8 @@ private:
     int cur_ = -1;
     std::uint64_t hash_ = 0;
     float x1_ = 0, y1_ = 0, x2_ = 0, y2_ = 0, u2_ = 0, v2_ = 0;  // the current texture's quad and UVs
-    std::uint64_t rasters_ = 0, pushes_ = 0, drops_ = 0;
+    std::uint64_t rasters_ = 0, pushes_ = 0, drops_ = 0, replaced_ = 0, deferred_ = 0;
+    std::uint64_t ticks_ = 0, pushedAt_[2] = {};  // tick of the last push of each texture (0: never)
     // Split screen: a texture object + descriptor per scan-out buffer (header page +0x2000 / +0x1000).
     std::uint32_t tmplTs_[8] = {};
     std::uintptr_t scanObj_[8] = {};

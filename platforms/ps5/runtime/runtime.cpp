@@ -568,7 +568,7 @@ extern "C" void* shvi_ps5_runtime_thread(void* arg) {
         if (ctrl && ctrl->usleep_fn) {
             reinterpret_cast<void (*)(unsigned)>(static_cast<std::uintptr_t>(ctrl->usleep_fn))(2000u); // ~2ms
         } else {
-            for (volatile int i = 0; i < 200000; ++i) { /* no sleep fn: coarse spin, should not happen */ }
+            for (volatile int i = 0; i < 200000; i = i + 1) { /* no sleep fn: coarse spin, should not happen */ }
         }
     }
     return nullptr;

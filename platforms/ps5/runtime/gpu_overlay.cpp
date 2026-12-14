@@ -203,10 +203,17 @@ bool Overlay::Init(const Env& env) {
     return true;
 }
 
-bool Overlay::Raster(const draw::Frame& frame) {
+int Overlay::Raster(const draw::Frame& frame) {
     std::uint32_t sw = kScreenW, sh = kScreenH;
     Box b = FrameBounds(frame, sw, sh);
-    if (b.Empty()) return false;
+    if (b.Empty()) return kRasterEmpty;
+    // The GPU draws a frame a few ticks after its item was queued. Never redraw a texture an in-flight
+    // frame may still sample: wait until its last push is kReuseTicks old, and keep showing the current one.
+    const int next = cur_ < 0 ? 0 : cur_ ^ 1;
+    if (pushedAt_[next] && ticks_ - pushedAt_[next] < kReuseTicks) {
+        ++deferred_;
+        return kRasterDeferred;
+    }
     if (static_cast<std::uint32_t>(b.W()) > kTexW || static_cast<std::uint32_t>(b.H()) > texH_) {
         // Too big for the texture at this resolution: lay the screen out smaller (the GPU scales it back up).
         const double s = std::min(double(kTexW) / b.W(), double(texH_) / b.H());
@@ -214,9 +221,8 @@ bool Overlay::Raster(const draw::Frame& frame) {
         b = FrameBounds(frame, sw, sh);
         b.x1 = std::min(b.x1, b.x0 + static_cast<int>(kTexW));
         b.y1 = std::min(b.y1, b.y0 + static_cast<int>(texH_));
-        if (b.Empty()) return false;
+        if (b.Empty()) return kRasterEmpty;
     }
-    const int next = cur_ < 0 ? 0 : cur_ ^ 1;
     auto* px = reinterpret_cast<std::uint8_t*>(pixels_[next]);
     for (int y = 0; y < b.H(); ++y) std::memset(px + std::size_t(y) * kTexW * 4, 0, std::size_t(b.W()) * 4);
     shvi_ps5_surface s{px, static_cast<std::uint32_t>(b.W()), static_cast<std::uint32_t>(b.H()), kTexW,
@@ -228,7 +234,7 @@ bool Overlay::Raster(const draw::Frame& frame) {
     u2_ = float(b.W()) / float(kTexW), v2_ = float(b.H()) / float(texH_);
     cur_ = next;
     ++rasters_;
-    return true;
+    return kRasterDone;
 }
 
 bool Overlay::Push() {
@@ -239,16 +245,27 @@ bool Overlay::Push() {
     if (idx == 0 || idx == 1) {
         auto* buf = reinterpret_cast<std::uint8_t*>(env_.list + std::uintptr_t(idx) * kBufferStride);
         auto* count = reinterpret_cast<volatile std::uint32_t*>(buf + kCountOffset);
-        const std::uint32_t n = *count;
-        if (n < kMaxItems) {
+        std::uint32_t n = *count;
+        // One menu item per list buffer: when the game runs more than one script update per rendered frame,
+        // the tick pushes into the same buffer twice; a second (translucent) quad over the first shows the old
+        // and the new menu at once. Overwrite our earlier item instead of appending another.
+        std::uint32_t slot = n;
+        for (std::uint32_t i = 0; i < n && i < kMaxItems; ++i) {
+            std::uint64_t t = 0;
+            std::memcpy(&t, buf + std::size_t(i) * kItemBytes, 8);
+            if (t && (t == obj_[0] || t == obj_[1] || t == tmpl_ || t == mirror_)) { slot = i; break; }
+        }
+        if (slot < kMaxItems) {
             std::uint64_t tex = obj_[cur_];
             std::uint32_t rgba = 0xFFFFFFFFu;
             float u2 = u2_, v2 = v2_;
             if (mode == kSolid) tex = 0, rgba = 0xFF00FF80u;
             else if (mode == kGameTex) tex = tmpl_, u2 = v2 = 1.0f;
             else if (mode == kMirror) tex = mirror_, u2 = v2 = 1.0f;
-            WriteItem(buf + std::size_t(n) * kItemBytes, tex, x1_, y1_, x2_, y2_, rgba, 0.0f, 0.0f, u2, v2);
-            *count = n + 1;
+            WriteItem(buf + std::size_t(slot) * kItemBytes, tex, x1_, y1_, x2_, y2_, rgba, 0.0f, 0.0f, u2, v2);
+            if (slot == n) *count = n + 1;
+            else ++replaced_;
+            pushedAt_[cur_] = ticks_;
             ok = true;
         }
     }
@@ -258,6 +275,7 @@ bool Overlay::Push() {
 }
 
 bool Overlay::Tick(const draw::Frame& frame) {
+    ++ticks_;
     if (!ready_ || mode == kOff) return false;
     if (frame.empty()) {
         hash_ = 0;
@@ -265,8 +283,11 @@ bool Overlay::Tick(const draw::Frame& frame) {
     }
     const std::uint64_t h = FrameHash(frame);
     if (cur_ < 0 || h != hash_) {
-        if (!Raster(frame)) return false;
-        hash_ = h;
+        const int r = Raster(frame);
+        if (r == kRasterEmpty) return false;
+        if (r == kRasterDone) hash_ = h;
+        // kRasterDeferred: keep showing the current texture this tick; the raster is retried next tick.
+        if (cur_ < 0) return false;
     }
     return Push();
 }
