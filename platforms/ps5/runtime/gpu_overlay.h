@@ -56,11 +56,9 @@ void BuildTSharpEx(const std::uint32_t tmpl[8], std::uint64_t va, std::uint32_t 
                    std::uint32_t out[8]);
 
 // ---- Split screen (experimental) ------------------------------------------------------------------------
-// The game renders one camera per frame. The mod alternates the camera between the two players every frame;
-// each frame the game's renderer also draws, after the HUD, a sprite that samples the other half of the
-// screen from the newest scan-out buffer rendered with the OTHER camera. That buffer is recognised by a
-// small dark marker the previous frames drew in the top-left corner (view 0: dark red, view 1: dark blue).
-// SDR output only (scan-out R8G8B8A8); each half refreshes at half the game's frame rate.
+// The game renders one camera per frame. Hold each camera across several ticks, and retain the last
+// presented halves while the temporal history settles. Markers describe which halves are valid and
+// which layout produced them. The compositor cannot reset the game's temporal history. SDR only.
 enum SplitMode : int { kSplitNone = 0, kSplitVertical = 1, kSplitHorizontal = 2 };
 enum SplitStatus : int {
     kSplitOff = 0, kSplitRunning = 1, kSplitWaiting = 2,
@@ -72,15 +70,16 @@ enum SplitStatus : int {
 struct SplitFrame {
     int mode = kSplitNone;
     int view = 0;  // the camera this frame renders: 0 = P1, 1 = P2
+    bool settled = true;
     std::uint32_t width = 0, height = 0, format = 0, count = 0, current = 0;
     std::uint64_t buffers[8] = {};
 };
 struct NRect { float x1, y1, x2, y2; };
 // The half of the screen that belongs to `view` (normalised).
 NRect SplitHalf(int mode, int view);
-// 0xRRGGBBAA of the marker for `view`; and which view a scan-out pixel's bytes (R, G, B, A) carry: 0 = none.
-std::uint32_t MarkerRgba(int view);
-int ReadMarker(const volatile std::uint8_t* px);  // 1 = view 0, 2 = view 1
+// Marker carries a two-bit valid-half mask and the layout. -1 means no valid marker.
+std::uint32_t MarkerRgba(int mode, int mask);
+int ReadMarker(const volatile std::uint8_t* px, int mode);
 
 // Patch a copy of a live 0x80-byte texture object (`obj`, at address `self`) to describe our texture.
 void PatchTexture(std::uint8_t obj[0x80], std::uint64_t self, std::uint64_t pixels, std::uint64_t tsharp,
@@ -179,7 +178,8 @@ private:
     std::uintptr_t scanObj_[8] = {};
     std::uint64_t scanVa_[8] = {};
     std::uint32_t scanW_ = 0, scanH_ = 0;
-    int splitSrc_ = -1;
+    int splitSrc_ = -1, splitMode_ = kSplitNone;
+    unsigned splitWarmup_ = 0;
     std::uint32_t splitMisses_ = 0;
 };
 

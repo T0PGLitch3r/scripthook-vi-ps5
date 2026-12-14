@@ -387,7 +387,7 @@ volatile std::uint32_t shvi_ps5_gpu_mode = SHVI_GPU_MODE;
 std::atomic<int> g_splitMode{0}, g_splitView{0}, g_splitSwap{0}, g_splitStatus{0};
 extern "C" void shvi_ps5_split_set(int mode, int view, int swapTiming) {
     g_splitMode.store(mode, std::memory_order_relaxed);
-    g_splitView.store(view & 1, std::memory_order_relaxed);
+    g_splitView.store(view & 3, std::memory_order_relaxed);
     g_splitSwap.store(swapTiming ? 1 : 0, std::memory_order_relaxed);
 }
 extern "C" int shvi_ps5_split_status(void) { return g_splitStatus.load(std::memory_order_relaxed); }
@@ -395,15 +395,17 @@ extern "C" int shvi_ps5_split_status(void) { return g_splitStatus.load(std::memo
 namespace {
 void SplitTick() {
     using namespace shvi::ps5::gpu;
-    static int prevView = 0, lastStatus = 0;
+    static int prevView = 2, prevMode = 0, lastStatus = 0;
     const int mode = g_splitMode.load(std::memory_order_relaxed);
     const int view = g_splitView.load(std::memory_order_relaxed);
     // "Swap timing": the game shows a camera change one frame late, so this frame renders last frame's view.
-    const int rendered = g_splitSwap.load(std::memory_order_relaxed) ? prevView : view;
-    prevView = view;
+    const int rendered = g_splitSwap.load(std::memory_order_relaxed) ? (mode == prevMode ? prevView : 2) : view;
+    prevView = mode ? view : 2;
+    prevMode = mode;
     SplitFrame f;
     f.mode = mode;
-    f.view = rendered;
+    f.view = rendered & 1;
+    f.settled = (rendered & 2) == 0;
     shvi_ps5_control_page* ctrl = shvi_ps5_runtime_ctrl;
     if (mode && ctrl) {
         const shvi_ps5_game_profile& pr = ctrl->profile;

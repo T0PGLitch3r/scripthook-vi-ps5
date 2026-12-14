@@ -312,15 +312,18 @@ void TestSplitHelpers() {
     auto fill = [&](std::uint8_t r_, std::uint8_t g_, std::uint8_t b_) {
         for (int i = 0; i < 3; ++i) px[i * 4] = r_, px[i * 4 + 1] = g_, px[i * 4 + 2] = b_, px[i * 4 + 3] = 255;
     };
-    fill(0x30, 0, 0); CHECK(ReadMarker(px) == 1);
-    fill(0, 0, 0x30); CHECK(ReadMarker(px) == 2);
-    fill(0x2C, 3, 5); CHECK(ReadMarker(px) == 1);       // a little grain is fine
-    fill(0, 0, 0); CHECK(ReadMarker(px) == 0);           // black
-    fill(200, 10, 10); CHECK(ReadMarker(px) == 0);       // a bright red scene is not a marker
-    fill(0x30, 0x30, 0x30); CHECK(ReadMarker(px) == 0);  // grey
-    fill(0x30, 0, 0); px[8 + 2] = 0x30, px[8] = 0;       // pixels disagree
-    CHECK(ReadMarker(px) == 0);
-    CHECK(MarkerRgba(0) == 0x300000FFu && MarkerRgba(1) == 0x000030FFu);
+    for (int mode : {kSplitVertical, kSplitHorizontal}) {
+        for (int mask = 0; mask < 4; ++mask) {
+            const auto rgba = MarkerRgba(mode, mask);
+            fill(rgba >> 24, rgba >> 16, rgba >> 8);
+            CHECK(ReadMarker(px, mode) == mask);
+            CHECK(ReadMarker(px, mode == kSplitVertical ? kSplitHorizontal : kSplitVertical) == -1);
+        }
+    }
+    fill(0, 0, 0); CHECK(ReadMarker(px, kSplitVertical) == -1);
+    fill(200, 48, 10); CHECK(ReadMarker(px, kSplitVertical) == -1);
+    fill(48, 48, 0); px[8] = 0;
+    CHECK(ReadMarker(px, kSplitVertical) == -1);
     std::uint32_t t[8];
     BuildTSharpEx(kGameBc1, 0x2000000000ull, 3840, 2160, kSw64KbRX, t);
     CHECK(((t[3] >> 20) & 0x1F) == 27 && ((t[1] >> 20) & 0x1FF) == 56 && t[0] == 0x20000000u);
@@ -371,52 +374,64 @@ void TestSplitFlow() {
     bad = sf, bad.current = 3;
     CHECK(o.Split(bad) == kSplitNoFlip && count() == 0);
 
-    // The game: the frame queued at tick k is drawn into buffer (k % 3) and shown two ticks later (one frame of
-    // render latency, triple buffering). "Drawing" writes the marker item's colour into the corner pixels.
-    int running = 0;
-    for (int k = 0; k < 40; ++k) {
-        sf.view = k & 1;
-        sf.current = static_cast<std::uint32_t>((k + 3 - 2) % 3);  // the frame queued 2 ticks ago is on screen
-        reset();
-        const int st = o.Split(sf);
-        CHECK(st == kSplitRunning || st == kSplitWaiting);
-        if (k >= 4) CHECK(st == kSplitRunning);
-        const std::uint32_t n = count();
-        CHECK(n == (st == kSplitRunning ? 3u : 2u));
-        const std::uint8_t* items = buf;
-        if (st == kSplitRunning) {
-            ++running;
-            // the copy samples a buffer carrying the OTHER camera, over the other half, with matching UVs
-            const int src = o.SplitSource();
-            CHECK(src >= 0 && Get<std::uint64_t>(items, 0) == o.ScanTexture(src));
-            CHECK(ReadMarker(scan[src].data()) == ((k & 1) ^ 1) + 1);
-            const NRect h = SplitHalf(kSplitVertical, (k & 1) ^ 1);
-            CHECK(Get<float>(items, 12) == h.x1 && Get<float>(items, 20) == h.x2 && Get<float>(items, 64) == h.x1 &&
-                  Get<float>(items, 72) == h.x2);
-            const auto* obj = reinterpret_cast<const std::uint8_t*>(o.ScanTexture(src));
-            CHECK(Get<std::uint64_t>(obj, 0x18) == sf.buffers[src] && Get<std::uint16_t>(obj, 0x38) == W);
-            const auto* ts = reinterpret_cast<const std::uint32_t*>(Get<std::uint64_t>(obj, 0x78));
-            CHECK(((ts[3] >> 20) & 0x1F) == kSw64KbRX);
-            items += kItemBytes;
+    // Simulate two render latencies and both layouts. A retained half must come only from
+    // the presented buffer, and after warm-up neither half may be missing during camera cuts.
+    for (int mode : {kSplitVertical, kSplitHorizontal}) {
+        for (int lag : {1, 2}) {
+            for (auto& b : scan) std::memset(b.data(), 0xC0, 64);
+            bad = sf; bad.mode = kSplitNone; reset(); CHECK(o.Split(bad) == kSplitOff);
+            sf.mode = mode;
+            int running = 0;
+            for (int k = 0; k < 64; ++k) {
+                sf.view = (k / 4) & 1;
+                sf.settled = (k % 4) >= 2;
+                sf.current = static_cast<std::uint32_t>((k + 3 - lag) % 3);
+                const int previous = ReadMarker(scan[sf.current].data(), mode);
+                const int retained = k >= 3 && previous > 0 ? previous : 0;
+                const int fresh = sf.settled ? 1 << sf.view : 0;
+                const int mask = retained | fresh;
+                reset();
+                const int st = o.Split(sf);
+                CHECK(st == (mask == 3 ? kSplitRunning : kSplitWaiting));
+                if (k >= 16) CHECK(st == kSplitRunning);
+                if (st == kSplitRunning) ++running;
+                CHECK(count() == (sf.settled ? 3u : 4u));
+                const std::uint8_t* items = buf;
+                for (int v = 0; v < 2; ++v) {
+                    if (fresh & (1 << v)) continue;
+                    const NRect h = SplitHalf(mode, v);
+                    const bool have = (retained & (1 << v)) != 0;
+                    CHECK(Get<std::uint64_t>(items, 0) == (have ? o.ScanTexture(sf.current) : 0));
+                    CHECK(Get<std::uint32_t>(items, 44) == (have ? 0xFFFFFFFFu : 0xFF000000u));
+                    CHECK(Get<float>(items, 12) == h.x1 && Get<float>(items, 16) == h.y1 &&
+                          Get<float>(items, 20) == h.x2 && Get<float>(items, 24) == h.y2 &&
+                          Get<float>(items, 64) == h.x1 && Get<float>(items, 68) == h.y1);
+                    if (have) {
+                        CHECK(o.SplitSource() == static_cast<int>(sf.current));
+                        const auto* obj = reinterpret_cast<const std::uint8_t*>(o.ScanTexture(sf.current));
+                        CHECK(Get<std::uint64_t>(obj, 0x18) == sf.buffers[sf.current]);
+                        const auto* ts = reinterpret_cast<const std::uint32_t*>(Get<std::uint64_t>(obj, 0x78));
+                        CHECK(((ts[3] >> 20) & 0x1F) == kSw64KbRX);
+                        CHECK(((ts[3] >> 9) & 7) == 1);  // sampled alpha is opaque
+                    }
+                    items += kItemBytes;
+                }
+                const std::uint32_t rgba = MarkerRgba(mode, mask);
+                const std::uint32_t bytes = Get<std::uint32_t>(items, 44);
+                CHECK(bytes == ((rgba >> 24) | ((rgba >> 8) & 0xFF00u) | ((rgba << 8) & 0xFF0000u) | (rgba << 24)));
+                CHECK(Get<std::uint32_t>(items + kItemBytes, 44) == 0xFF000000u);
+                auto& dst = scan[k % 3];
+                for (int p = 0; p < 4; ++p) std::memcpy(&dst[p * 4], &bytes, 4);
+            }
+            CHECK(running >= 48);
         }
-        // the marker item: solid, top-left, this view's colour
-        CHECK(Get<std::uint64_t>(items, 0) == 0 && Get<float>(items, 12) == 0.0f && Get<float>(items, 20) > 0.0f);
-        const std::uint32_t rgba = MarkerRgba(k & 1);
-        const std::uint32_t bytes = Get<std::uint32_t>(items, 44);
-        CHECK(bytes == ((rgba >> 24) | ((rgba >> 8) & 0xFF00u) | ((rgba << 8) & 0xFF0000u) | (rgba << 24)));
-        // the divider
-        CHECK(Get<std::uint32_t>(items + kItemBytes, 44) == 0xFF000000u);
-        // GPU: draw this frame into buffer k % 3
-        auto& dst = scan[k % 3];
-        for (int p = 0; p < 4; ++p) std::memcpy(&dst[p * 4], &bytes, 4);
     }
-    CHECK(running >= 35);
-
-    // Nothing carries a marker any more (e.g. the game stopped drawing our items): waiting, then no source.
+    // No presented marker: stale/unavailable sources must not be sampled.
     for (auto& b : scan) std::memset(b.data(), 0xC0, 64);
+    sf.settled = false;
     int st = 0;
     for (int k = 0; k < 95; ++k) { reset(); st = o.Split(sf); }
-    CHECK(st == kSplitNoSource && o.SplitSource() == -1 && count() == 2);
+    CHECK(st == kSplitNoSource && o.SplitSource() == -1 && count() == 4);
     // A full list: nothing written, counted as a drop.
     std::uint32_t full = kMaxItems - 1;
     std::memcpy(buf + kCountOffset, &full, 4);

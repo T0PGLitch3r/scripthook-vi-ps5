@@ -298,19 +298,22 @@ NRect SplitHalf(int mode, int view) {
     return second ? NRect{0.5f, 0.0f, 1.0f, 1.0f} : NRect{0.0f, 0.0f, 0.5f, 1.0f};
 }
 
-std::uint32_t MarkerRgba(int view) { return view == 0 ? 0x300000FFu : 0x000030FFu; }
+std::uint32_t MarkerRgba(int mode, int mask) {
+    // Red and blue encode the valid halves; green distinguishes the two layouts.
+    return ((mask & 1) ? 0x30000000u : 0u) | ((mask & 2) ? 0x00003000u : 0u) |
+           (mode == kSplitHorizontal ? 0x00600000u : 0x00300000u) | 0xFFu;
+}
 
-int ReadMarker(const volatile std::uint8_t* px) {
-    // Pixel (0, 0) is the first 4 bytes of a SW_64KB_R_X surface (every coordinate bit is zero). Two more
-    // pixels of the same micro-block are checked too, and all must agree: the marker is 16x16 pixels.
-    int got = 0;
+int ReadMarker(const volatile std::uint8_t* px, int mode) {
+    int got = -1;
     for (int i = 0; i < 3; ++i) {
-        const int r = px[i * 4 + 0], g = px[i * 4 + 1], b = px[i * 4 + 2];
-        int m = 0;
-        if (r >= 24 && r <= 96 && g < 14 && b < 14) m = 1;
-        else if (b >= 24 && b <= 96 && g < 14 && r < 14) m = 2;
-        if (m == 0 || (got && m != got)) return 0;
-        got = m;
+        const int r = px[i * 4], g = px[i * 4 + 1], b = px[i * 4 + 2];
+        const int green = mode == kSplitHorizontal ? 96 : 48;
+        if (g < green - 10 || g > green + 10) return -1;
+        if ((r >= 10 && (r < 38 || r > 58)) || (b >= 10 && (b < 38 || b > 58))) return -1;
+        const int mask = (r >= 38 ? 1 : 0) | (b >= 38 ? 2 : 0);
+        if (got >= 0 && got != mask) return -1;
+        got = mask;
     }
     return got;
 }
@@ -319,6 +322,7 @@ int Overlay::Split(const SplitFrame& f) {
     if (f.mode != kSplitVertical && f.mode != kSplitHorizontal) {
         splitMisses_ = 0;
         splitSrc_ = -1;
+        splitMode_ = kSplitNone;
         return kSplitOff;
     }
     if (!ready_) return kSplitNoGpu;
@@ -327,6 +331,11 @@ int Overlay::Split(const SplitFrame& f) {
         f.height > 4320)
         return kSplitNoFlip;
 
+    if (splitMode_ != f.mode || f.width != scanW_ || f.height != scanH_) {
+        splitMode_ = f.mode;
+        splitWarmup_ = f.count;
+        splitMisses_ = 0;
+    }
     // Texture objects over the scan-out buffers (rebuilt only when a buffer or the size changes).
     if (f.width != scanW_ || f.height != scanH_) {
         for (auto& v : scanVa_) v = 0;
@@ -334,11 +343,15 @@ int Overlay::Split(const SplitFrame& f) {
     }
     for (std::uint32_t i = 0; i < f.count; ++i) {
         const std::uint64_t va = f.buffers[i];
-        if (!va || va == scanVa_[i]) continue;
+        if (!va) { scanVa_[i] = 0; continue; }
+        if (va == scanVa_[i]) continue;
         const std::uintptr_t ts = env_.gpuMem + 0x1000 + 0x20 * static_cast<std::uintptr_t>(i);
         scanObj_[i] = env_.gpuMem + 0x2000 + 0x80 * static_cast<std::uintptr_t>(i);
         std::uint32_t t[8];
         BuildTSharpEx(tmplTs_, va, f.width, f.height, kSw64KbRX, t);
+        // Scan-out alpha is not a sprite opacity channel. Force sampled alpha to ONE
+        // (DST_SEL_W = 1) to avoid blending the retained view over the live camera.
+        t[3] = (t[3] & ~(7u << 9)) | (1u << 9);
         std::memcpy(reinterpret_cast<void*>(ts), t, sizeof t);
         auto* o = reinterpret_cast<std::uint8_t*>(scanObj_[i]);
         std::memcpy(o, reinterpret_cast<const void*>(tmpl_), 0x80);
@@ -347,20 +360,18 @@ int Overlay::Split(const SplitFrame& f) {
         Log(Line().S("split: scan-out buffer texture ").X(scanObj_[i]).S(" -> ").X(va).C());
     }
 
-    // The newest buffer that carries the other camera's marker (on screen first, then older ones).
-    const int other = (f.view & 1) ^ 1;
+    // Only reuse the currently presented buffer. Older ring entries can be in flight or
+    // already overwritten. The marker certifies which halves of that composite can be reused.
     splitSrc_ = -1;
-    for (std::uint32_t k = 0; k < f.count; ++k) {
-        const std::uint32_t idx = (f.current + f.count - k) % f.count;
-        if (!f.buffers[idx] || f.buffers[idx] != scanVa_[idx]) continue;
-        if (ReadMarker(reinterpret_cast<const volatile std::uint8_t*>(static_cast<std::uintptr_t>(f.buffers[idx]))) ==
-            other + 1) {
-            splitSrc_ = static_cast<int>(idx);
-            break;
-        }
+    int retained = 0;
+    if (splitWarmup_) --splitWarmup_;
+    else if (f.count > 1 && f.buffers[f.current] && f.buffers[f.current] == scanVa_[f.current]) {
+        const int mask = ReadMarker(reinterpret_cast<const volatile std::uint8_t*>(
+            static_cast<std::uintptr_t>(f.buffers[f.current])), f.mode);
+        if (mask > 0) { retained = mask; splitSrc_ = static_cast<int>(f.current); }
     }
-
-    const NRect h = SplitHalf(f.mode, other);
+    const int fresh = f.settled ? (1 << (f.view & 1)) : 0;
+    const int valid = fresh | retained;
     const float mw = 16.0f / static_cast<float>(f.width), mh = 16.0f / static_cast<float>(f.height);
     void* lock = reinterpret_cast<void*>(env_.lock);
     env_.acquire(lock);
@@ -370,12 +381,18 @@ int Overlay::Split(const SplitFrame& f) {
         auto* buf = reinterpret_cast<std::uint8_t*>(env_.list + std::uintptr_t(idx) * kBufferStride);
         auto* count = reinterpret_cast<volatile std::uint32_t*>(buf + kCountOffset);
         std::uint32_t n = *count;
-        if (n + 3 <= kMaxItems) {
-            if (splitSrc_ >= 0)  // the other player's half, from their last frame
-                WriteItem(buf + std::size_t(n++) * kItemBytes, scanObj_[splitSrc_], h.x1, h.y1, h.x2, h.y2, 0xFFFFFFFFu,
+        const unsigned needed = 2u + (fresh ? 1u : 2u);
+        if (n + needed <= kMaxItems) {
+            for (int v = 0; v < 2; ++v) {
+                if (fresh & (1 << v)) continue;
+                const NRect h = SplitHalf(f.mode, v);
+                const bool have = (retained & (1 << v)) != 0;
+                // A missing half is black, not a misleading duplicate of the other player.
+                WriteItem(buf + std::size_t(n++) * kItemBytes, have ? scanObj_[splitSrc_] : 0,
+                          h.x1, h.y1, h.x2, h.y2, have ? 0xFFFFFFFFu : 0x000000FFu,
                           h.x1, h.y1, h.x2, h.y2);
-            // this frame's camera, read back when this buffer becomes a source
-            WriteItem(buf + std::size_t(n++) * kItemBytes, 0, 0.0f, 0.0f, mw, mh, MarkerRgba(f.view & 1), 0, 0, 1, 1);
+            }
+            WriteItem(buf + std::size_t(n++) * kItemBytes, 0, 0.0f, 0.0f, mw, mh, MarkerRgba(f.mode, valid), 0, 0, 1, 1);
             // the divider
             const float dx = 3.0f / static_cast<float>(f.width), dy = 3.0f / static_cast<float>(f.height);
             if (f.mode == kSplitVertical)
@@ -388,7 +405,7 @@ int Overlay::Split(const SplitFrame& f) {
     }
     env_.release(lock);
     if (!pushed) ++drops_;
-    if (splitSrc_ >= 0) {
+    if (pushed && valid == 3) {
         splitMisses_ = 0;
         return kSplitRunning;
     }
