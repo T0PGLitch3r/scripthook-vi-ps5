@@ -17,12 +17,12 @@ MAP   := $(BUILD)/shvi_mapstart.elf
 RUN   := $(BUILD)/ScriptHookVI.elf
 PROBE := $(BUILD)/shvi_probetramp.elf
 
-CFLAGS := -Wall -Wextra -g -O2
+CFLAGS := -Wall -Wextra -g -O2 -include klogfile.h
 
 SRCS := main.c proc.c proc_select.c inject.c elfmap.c dynsym.c imgmap.c profile.c hooks.c notify.c target.c \
-        scan.c resolve.c targets_ps5.c
+        scan.c resolve.c targets_ps5.c kcall.c klogfile.c state.c
 HDRS := proc.h inject.h elfmap.h dynsym.h imgmap.h profile.h hooks.h detour.h notify.h target.h \
-        scan.h resolve.h targets_ps5.h ../runtime/game_profile.h
+        scan.h resolve.h targets_ps5.h kcall.h klogfile.h state.h ../runtime/game_profile.h
 
 all: $(ELF) $(JIT) $(PRE) $(MAP) $(RUN) $(PROBE)
 

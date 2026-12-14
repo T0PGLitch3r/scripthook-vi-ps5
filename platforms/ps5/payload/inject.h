@@ -60,6 +60,11 @@ intptr_t remote_resolve(pid_t pid, const char *sym);
  * executable pages afterwards with kernel_mprotect (W^X). */
 int64_t remote_mmap(remote_ctx *c, size_t len, int prot, int *ok);
 
+/* Map `len` bytes of SYSTEM flexible memory (sceKernelMapNamedSystemFlexibleMemory) in the target, outside the
+ * game's own small budget. Sets *ok; returns the address (-1 on failure). remote_mmap / remote_mmap_hint try
+ * this first and fall back to the game's mmap. */
+int64_t remote_mmap_sysflex(remote_ctx *c, size_t len, int prot, int *ok);
+
 /* Like remote_mmap, but it passes `addr` as an advisory hint (no MAP_FIXED). The kernel returns a free
  * region at or above it. It never overwrites an existing mapping. The returned address may differ from
  * `addr`, and may be far away if nothing is free near the hint. So the caller checks it and gives it back

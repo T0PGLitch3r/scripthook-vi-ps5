@@ -218,26 +218,235 @@ void TestOverlayFlow() {
     // the texture holds the panel colour where the panel is (straight alpha, ~0xE0)
     const auto* px = reinterpret_cast<const std::uint32_t*>(Get<std::uint64_t>(obj0, 0x18));
     CHECK((px[kTexW * 20 + 20] >> 24) >= 0xDF && (px[kTexW * 20 + 20] & 0xFF) == 0x10);
-    // same frame: no new raster, one more item; changed frame: raster into the other texture
-    CHECK(o.Tick(menu) && count() == 2 && o.Rasters() == 1);
+    // same frame, same list buffer (two script updates in one rendered frame): no new raster, and our item
+    // is overwritten in place, never stacked (a second translucent quad showed old + new menus at once)
+    CHECK(o.Tick(menu) && count() == 1 && o.Rasters() == 1 && o.Replaced() == 1);
+    // changed frame: raster into the other texture (never pushed yet, so free), still one item
     menu[1].text = "Trainer!";
-    CHECK(o.Tick(menu) && count() == 3 && o.Rasters() == 2);
-    CHECK(Get<std::uint64_t>(buf + 2 * kItemBytes, 0) == o.Texture(1));
+    CHECK(o.Tick(menu) && count() == 1 && o.Rasters() == 2);
+    CHECK(Get<std::uint64_t>(buf, 0) == o.Texture(1));
+    // the game's own items before ours stay; ours is found among them
+    {
+        std::uint8_t* other = buf;  // put a game item in front, ours after it
+        std::uint8_t ours[kItemBytes];
+        std::memcpy(ours, other, kItemBytes);
+        WriteItem(other, 0x1234, 0, 0, 1, 1, 0xFFFFFFFFu, 0, 0, 1, 1);
+        std::memcpy(other + kItemBytes, ours, kItemBytes);
+        std::uint32_t two = 2;
+        std::memcpy(buf + kCountOffset, &two, 4);
+        CHECK(o.Tick(menu) && count() == 2 && Get<std::uint64_t>(buf, 0) == 0x1234 &&
+              Get<std::uint64_t>(buf + kItemBytes, 0) == o.Texture(1));
+    }
     // an empty frame queues nothing; the other buffer index is honoured; a full list drops
-    CHECK(!o.Tick({}) && count() == 3);
+    CHECK(!o.Tick({}) && count() == 2);
     f.index = 0;
     CHECK(o.Tick(menu) && Get<std::uint32_t>(f.list.data(), kCountOffset) == 1);
+    std::memset(f.list.data(), 0, kItemBytes);  // the game drew and recycled this buffer
     std::uint32_t full = kMaxItems;
     std::memcpy(f.list.data() + kCountOffset, &full, 4);
     CHECK(!o.Tick(menu) && o.Drops() == 1);
     f.index = 7;  // garbage index: refused, nothing written
     CHECK(!o.Tick(menu) && o.Drops() == 2);
-    CHECK(g_acq == g_rel && g_acq == 6);  // every push attempt locked and unlocked once (not the empty frame)
+    CHECK(g_acq == g_rel && g_acq == 7);  // every push attempt locked and unlocked once (not the empty frame)
+    g_fake = nullptr;
+}
+// A texture an in-flight frame may still sample is never redrawn: fast menu changes wait (showing the
+// current texture) until the other texture's last push is kReuseTicks old.
+void TestRasterReuse() {
+    Fake f;
+    g_fake = &f;
+    g_acq = g_rel = 0;
+    f.gpu.resize(kBlockBytes + 0x10000);
+    f.list.resize(2 * kBufferStride);
+    std::memcpy(f.tsharp, kGameBc1, sizeof f.tsharp);
+    const std::uint64_t tp = reinterpret_cast<std::uintptr_t>(f.tsharp);
+    std::memcpy(f.tmpl + 0x78, &tp, 8);
+    Env env;
+    env.gpuMem = (reinterpret_cast<std::uintptr_t>(f.gpu.data()) + 0xFFFF) & ~std::uintptr_t(0xFFFF);
+    env.gpuMemSize = kBlockBytes;
+    env.list = reinterpret_cast<std::uintptr_t>(f.list.data());
+    env.listIndex = reinterpret_cast<std::uintptr_t>(&f.index);
+    env.lock = reinterpret_cast<std::uintptr_t>(&f.lock);
+    env.acquire = &Acquire;
+    env.release = &Release;
+    env.lookup = &Lookup;
+    env.log = &Log;
+    Overlay o;
+    CHECK(o.Init(env));
+    auto frameN = [](int n) {
+        char t[16];
+        std::snprintf(t, sizeof t, "Item %d", n);
+        return shvi::draw::Frame{R(0.6f, 0.2f, 0.3f, 0.5f, 0x101820E0), T(t, 0.62f, 0.22f, 0.5f, 0xFFFFFFFF)};
+    };
+    auto shown = [&] { return Get<std::uint64_t>(f.list.data() + std::size_t(f.index) * kBufferStride, 0); };
+    // The game alternates list buffers every frame and resets the one it is about to fill.
+    int tick = 0;
+    auto step = [&](const shvi::draw::Frame& fr) {
+        f.index = tick++ & 1;
+        std::uint8_t* b = f.list.data() + std::size_t(f.index) * kBufferStride;
+        std::memset(b, 0, kItemBytes);
+        std::uint32_t z = 0;
+        std::memcpy(b + kCountOffset, &z, 4);
+        return o.Tick(fr);
+    };
+    CHECK(step(frameN(1)) && shown() == o.Texture(0));  // tick 1: tex0
+    CHECK(step(frameN(2)) && shown() == o.Texture(1));  // tick 2: tex1 (never pushed: free)
+    // tick 3: a third menu state at once: tex0 was pushed at tick 1 (2 ticks ago): deferred, tex1 stays
+    CHECK(step(frameN(3)) && shown() == o.Texture(1) && o.Deferred() == 1 && o.Rasters() == 2);
+    CHECK(step(frameN(3)) && shown() == o.Texture(1) && o.Rasters() == 2);  // tick 4: still waiting
+    CHECK(step(frameN(3)) && shown() == o.Texture(0) && o.Rasters() == 3);  // tick 5: tex0 4 ticks old: drawn
+    // every tick showed exactly one item: no frame without the menu (that would flicker too)
+    CHECK(step(frameN(3)) && shown() == o.Texture(0) && o.Rasters() == 3);
+    CHECK(g_acq == g_rel);
+    g_acq = g_rel = 0;
+    g_fake = nullptr;
+}
+
+// ---- split screen ----
+void TestSplitHelpers() {
+    const NRect l = SplitHalf(kSplitVertical, 0), r = SplitHalf(kSplitVertical, 1);
+    CHECK(l.x1 == 0 && l.x2 == 0.5f && l.y2 == 1 && r.x1 == 0.5f && r.x2 == 1);
+    const NRect tp = SplitHalf(kSplitHorizontal, 0), bt = SplitHalf(kSplitHorizontal, 1);
+    CHECK(tp.y1 == 0 && tp.y2 == 0.5f && tp.x2 == 1 && bt.y1 == 0.5f && bt.y2 == 1);
+    std::uint8_t px[12];
+    auto fill = [&](std::uint8_t r_, std::uint8_t g_, std::uint8_t b_) {
+        for (int i = 0; i < 3; ++i) px[i * 4] = r_, px[i * 4 + 1] = g_, px[i * 4 + 2] = b_, px[i * 4 + 3] = 255;
+    };
+    for (int mode : {kSplitVertical, kSplitHorizontal}) {
+        for (int mask = 0; mask < 4; ++mask) {
+            const auto rgba = MarkerRgba(mode, mask);
+            fill(rgba >> 24, rgba >> 16, rgba >> 8);
+            CHECK(ReadMarker(px, mode) == mask);
+            CHECK(ReadMarker(px, mode == kSplitVertical ? kSplitHorizontal : kSplitVertical) == -1);
+        }
+    }
+    fill(0, 0, 0); CHECK(ReadMarker(px, kSplitVertical) == -1);
+    fill(200, 48, 10); CHECK(ReadMarker(px, kSplitVertical) == -1);
+    fill(48, 48, 0); px[8] = 0;
+    CHECK(ReadMarker(px, kSplitVertical) == -1);
+    std::uint32_t t[8];
+    BuildTSharpEx(kGameBc1, 0x2000000000ull, 3840, 2160, kSw64KbRX, t);
+    CHECK(((t[3] >> 20) & 0x1F) == 27 && ((t[1] >> 20) & 0x1FF) == 56 && t[0] == 0x20000000u);
+    CHECK((((t[2] & 0xFFF) << 2) | (t[1] >> 30)) + 1 == 3840 && ((t[2] >> 14) & 0x3FFF) + 1 == 2160);
+}
+
+void TestSplitFlow() {
+    Fake f;
+    g_fake = &f;
+    g_acq = g_rel = 0;
+    f.gpu.resize(kBlockBytes + 0x10000);
+    f.list.resize(2 * kBufferStride);
+    std::memcpy(f.tsharp, kGameBc1, sizeof f.tsharp);
+    const std::uint64_t tp = reinterpret_cast<std::uintptr_t>(f.tsharp);
+    std::memcpy(f.tmpl + 0x78, &tp, 8);
+    Env env;
+    env.gpuMem = (reinterpret_cast<std::uintptr_t>(f.gpu.data()) + 0xFFFF) & ~std::uintptr_t(0xFFFF);
+    env.gpuMemSize = kBlockBytes;
+    env.list = reinterpret_cast<std::uintptr_t>(f.list.data());
+    env.listIndex = reinterpret_cast<std::uintptr_t>(&f.index);
+    env.lock = reinterpret_cast<std::uintptr_t>(&f.lock);
+    env.acquire = &Acquire;
+    env.release = &Release;
+    env.lookup = &Lookup;
+    env.log = &Log;
+
+    Overlay o;
+    SplitFrame sf;
+    sf.mode = kSplitVertical;
+    CHECK(o.Split(sf) == kSplitNoGpu);
+    CHECK(o.Init(env));
+    f.index = 0;
+    std::uint8_t* buf = f.list.data();
+    auto count = [&] { return Get<std::uint32_t>(buf, kCountOffset); };
+    auto reset = [&] { std::uint32_t z = 0; std::memcpy(buf + kCountOffset, &z, 4); };
+
+    // Three scan-out buffers (256 x 128, RGBA8). Every pixel starts as a bright scene.
+    const std::uint32_t W = 256, H = 128;
+    std::vector<std::vector<std::uint8_t>> scan(3, std::vector<std::uint8_t>(W * H * 4, 0xC0));
+    sf.width = W, sf.height = H, sf.format = 28, sf.count = 3, sf.current = 0;
+    for (int i = 0; i < 3; ++i) sf.buffers[i] = reinterpret_cast<std::uintptr_t>(scan[i].data());
+
+    SplitFrame bad = sf;
+    bad.mode = kSplitNone;
+    CHECK(o.Split(bad) == kSplitOff && count() == 0);
+    bad = sf, bad.format = 24;
+    CHECK(o.Split(bad) == kSplitHdr && count() == 0);
+    bad = sf, bad.current = 3;
+    CHECK(o.Split(bad) == kSplitNoFlip && count() == 0);
+
+    // Simulate two render latencies and both layouts. A retained half must come only from
+    // the presented buffer, and after warm-up neither half may be missing during camera cuts.
+    for (int mode : {kSplitVertical, kSplitHorizontal}) {
+        for (int lag : {1, 2}) {
+            for (auto& b : scan) std::memset(b.data(), 0xC0, 64);
+            bad = sf; bad.mode = kSplitNone; reset(); CHECK(o.Split(bad) == kSplitOff);
+            sf.mode = mode;
+            int running = 0;
+            for (int k = 0; k < 64; ++k) {
+                sf.view = (k / 4) & 1;
+                sf.settled = (k % 4) >= 2;
+                sf.current = static_cast<std::uint32_t>((k + 3 - lag) % 3);
+                const int previous = ReadMarker(scan[sf.current].data(), mode);
+                const int retained = k >= 3 && previous > 0 ? previous : 0;
+                const int fresh = sf.settled ? 1 << sf.view : 0;
+                const int mask = retained | fresh;
+                reset();
+                const int st = o.Split(sf);
+                CHECK(st == (mask == 3 ? kSplitRunning : kSplitWaiting));
+                if (k >= 16) CHECK(st == kSplitRunning);
+                if (st == kSplitRunning) ++running;
+                CHECK(count() == (sf.settled ? 3u : 4u));
+                const std::uint8_t* items = buf;
+                for (int v = 0; v < 2; ++v) {
+                    if (fresh & (1 << v)) continue;
+                    const NRect h = SplitHalf(mode, v);
+                    const bool have = (retained & (1 << v)) != 0;
+                    CHECK(Get<std::uint64_t>(items, 0) == (have ? o.ScanTexture(sf.current) : 0));
+                    CHECK(Get<std::uint32_t>(items, 44) == (have ? 0xFFFFFFFFu : 0xFF000000u));
+                    CHECK(Get<float>(items, 12) == h.x1 && Get<float>(items, 16) == h.y1 &&
+                          Get<float>(items, 20) == h.x2 && Get<float>(items, 24) == h.y2 &&
+                          Get<float>(items, 64) == h.x1 && Get<float>(items, 68) == h.y1);
+                    if (have) {
+                        CHECK(o.SplitSource() == static_cast<int>(sf.current));
+                        const auto* obj = reinterpret_cast<const std::uint8_t*>(o.ScanTexture(sf.current));
+                        CHECK(Get<std::uint64_t>(obj, 0x18) == sf.buffers[sf.current]);
+                        const auto* ts = reinterpret_cast<const std::uint32_t*>(Get<std::uint64_t>(obj, 0x78));
+                        CHECK(((ts[3] >> 20) & 0x1F) == kSw64KbRX);
+                        CHECK(((ts[3] >> 9) & 7) == 1);  // sampled alpha is opaque
+                    }
+                    items += kItemBytes;
+                }
+                const std::uint32_t rgba = MarkerRgba(mode, mask);
+                const std::uint32_t bytes = Get<std::uint32_t>(items, 44);
+                CHECK(bytes == ((rgba >> 24) | ((rgba >> 8) & 0xFF00u) | ((rgba << 8) & 0xFF0000u) | (rgba << 24)));
+                CHECK(Get<std::uint32_t>(items + kItemBytes, 44) == 0xFF000000u);
+                auto& dst = scan[k % 3];
+                for (int p = 0; p < 4; ++p) std::memcpy(&dst[p * 4], &bytes, 4);
+            }
+            CHECK(running >= 48);
+        }
+    }
+    // No presented marker: stale/unavailable sources must not be sampled.
+    for (auto& b : scan) std::memset(b.data(), 0xC0, 64);
+    sf.settled = false;
+    int st = 0;
+    for (int k = 0; k < 95; ++k) { reset(); st = o.Split(sf); }
+    CHECK(st == kSplitNoSource && o.SplitSource() == -1 && count() == 4);
+    // A full list: nothing written, counted as a drop.
+    std::uint32_t full = kMaxItems - 1;
+    std::memcpy(buf + kCountOffset, &full, 4);
+    o.Split(sf);
+    CHECK(count() == kMaxItems - 1);
+    CHECK(g_acq == g_rel);
+    g_acq = g_rel = 0;
     g_fake = nullptr;
 }
 }  // namespace
 
 int main() {
+    TestRasterReuse();
+    TestSplitHelpers();
+    TestSplitFlow();
     TestTSharp();
     TestPatchTexture();
     TestWriteItem();
