@@ -23,7 +23,7 @@ adds a loader that never needs the PS5 rebooted and works alongside the PoorDS4 
 
 | What | Where |
 |---|---|
-| **Loader v15.2** (`ScriptHookVI_v15.2.elf`) | [Releases](https://github.com/T0PGLitch3r/scripthook-vi-ps5/releases/tag/loader-v15.2) |
+| **Loader v15.2** (`ScriptHookVI_v15.2.elf`) | [releases/loader-v15.2/](releases/loader-v15.2/) (with `SHA256SUMS.txt`) |
 | How it works, v14 to v15.2 | [docs/ps5/NOPTRACE.md](docs/ps5/NOPTRACE.md) |
 | What I did to get it running | [below](#how-i-got-it-working-on-my-ps5) |
 
