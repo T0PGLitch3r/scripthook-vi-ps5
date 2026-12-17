@@ -32,6 +32,10 @@ public:
     int PedCreateStart(std::uint64_t model, float x, float y, float z, float heading, std::uint64_t* task) override;
     int ReadCreationTask(std::uint64_t task, std::int32_t* status, std::uint64_t ref[2]) override;
     int TaskIsCompleted(std::uint64_t task, std::int32_t* done) override;
+    // Async natives (VI_*_ASYNC) through a small script wrapper, as ScriptHook VI does on Xbox: placed in a page
+    // next to program "native"'s code, checked against the game's own wrappers first (native_task_ps5).
+    int NativeTask(std::uint64_t native, std::uint64_t taskType, const std::uint64_t* args, std::uint32_t argc,
+                   std::uint64_t* task) override;
     int OwnerTick() override;
 
     // Called (via the extern "C" shvi_ps5_record_program) from the loader-installed link detour, on a game
@@ -66,6 +70,34 @@ private:
     mutable int wrapperCheckStatus_ = 0;  // 0 = not checked, 1 = passed, -1 = failed
 
     bool CheckWrapperBytes() const;
+
+    // Wrappers for async natives and the vehicle sentinel (see the "Async natives" section of script_ps5.cpp).
+    struct TaskVm {
+        std::uint64_t program = 0;
+        std::uintptr_t code = 0;
+        bool obfuscated = false;
+        std::uint32_t nativeBase = 0;  // VM operand of a native = nativeBase + its handler's text offset
+        std::uintptr_t arena = 0;      // our page, within 4 GiB above code
+        std::uint32_t used = 0;
+        std::uint32_t arenaSize = 0;
+        // What the wrappers are run through: program native itself (callCode = its code, the page within
+        // 4 GiB above it), or, when no page is in reach, a copy of its header whose code base is our page.
+        std::uint64_t callProgram = 0;
+        std::uintptr_t callCode = 0;
+        bool copied = false;
+        int state = 0;                 // 0 unchecked, 1 ready, -1 refused (logged once)
+    };
+    std::mutex taskMu_;
+    TaskVm vm_;
+    struct Stub { std::uint8_t bytes[48]; std::uint32_t size; std::uint32_t offset; };
+    Stub stubs_[32] = {};
+    std::uint32_t stubCount_ = 0;
+    int OpenTaskVm(TaskVm** out);                                         // taskMu_ held
+    int PlaceStub(const std::uint8_t* bytes, std::uint32_t n, std::uint32_t* offset);  // taskMu_ held
+    int VehicleWrapper(std::uint32_t* offset, std::uint64_t* program);
+    // script_call into `program` (a program pointer) at `codeOffset`; CallFunction looks the program up by hash.
+    int CallProgram(std::uint64_t program, std::uint32_t codeOffset, const std::uint64_t* args, std::uint32_t argc,
+                    std::uint64_t* ret, std::uint32_t retc);
 };
 
 }  // namespace shvi::ps5

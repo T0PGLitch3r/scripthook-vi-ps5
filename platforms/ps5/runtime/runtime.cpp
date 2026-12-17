@@ -392,6 +392,18 @@ extern "C" void shvi_ps5_split_set(int mode, int view, int swapTiming) {
 }
 extern "C" int shvi_ps5_split_status(void) { return g_splitStatus.load(std::memory_order_relaxed); }
 
+// Solid quads from the mod (crosshairs, markers, bar fills), queued by the GPU overlay each tick.
+struct shvi_ps5_quad { float x, y, w, h; std::uint32_t rgba; };
+shvi::ps5::gpu::Overlay::Quad g_quads[shvi::ps5::gpu::Overlay::kMaxQuads];
+std::uint32_t g_quadCount = 0;
+extern "C" int shvi_ps5_gpu_quads(const shvi_ps5_quad* q, int n) {
+    if (n < 0) n = 0;
+    if (n > int(shvi::ps5::gpu::Overlay::kMaxQuads)) n = int(shvi::ps5::gpu::Overlay::kMaxQuads);
+    for (int i = 0; i < n; ++i) g_quads[i] = {q[i].x, q[i].y, q[i].w, q[i].h, q[i].rgba};
+    g_quadCount = static_cast<std::uint32_t>(n);
+    return g_gpuOverlay.Ready() ? 1 : 0;  // 0: the caller draws them itself
+}
+
 namespace {
 void SplitTick() {
     using namespace shvi::ps5::gpu;
@@ -424,6 +436,7 @@ void SplitTick() {
         }
     }
     const int st = mode && !g_gpuOverlay.Ready() ? kSplitNoGpu : g_gpuOverlay.Split(f);
+    g_gpuOverlay.SetOpaque(mode != 0 && st != kSplitNoGpu);
     g_splitStatus.store(st, std::memory_order_relaxed);
     if (st != lastStatus) {
         lastStatus = st;
@@ -464,6 +477,8 @@ void GpuOverlayTick() {
     }
     g_gpuOverlay.mode = static_cast<int>(shvi_ps5_gpu_mode);
     std::shared_ptr<const shvi::draw::Frame> f = shvi::draw::List().Front();
+    g_gpuOverlay.Quads(g_quads, g_quadCount);  // after the split items, before the menu
+    g_quadCount = 0;
     g_gpuOverlay.Tick(*f);
 }
 }  // namespace

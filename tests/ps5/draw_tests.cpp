@@ -234,6 +234,30 @@ static void TestImagesSkipped() {
     CHECK(ink == 0);
 }
 
+extern "C" int shvi_ps5_image_set(std::uint32_t id, const std::uint8_t* rgba, std::uint32_t w, std::uint32_t h);
+
+// A registered image is scaled into its box (h <= 0: the image's aspect), alpha-blended and tinted.
+static void TestImagesDrawn() {
+    // 2 x 1: opaque red | half-transparent blue
+    static const std::uint8_t px[] = {255, 0, 0, 255, 0, 0, 255, 128};
+    CHECK(shvi_ps5_image_set(9, px, 2, 1) == 0);
+    CHECK(shvi_ps5_image_set(0, px, 2, 1) != 0 && shvi_ps5_image_set(5000, px, 2, 1) != 0);
+    DrawList list;
+    list.AddImage(9, 0.0f, 0.0f, 0.5f, 0.0f, 0xFFFFFFFFu);  // 40 px wide, keep aspect: 20 px high
+    list.Publish();
+    auto f = list.Front();
+    Image im(80, 40, SHVI_PS5_FMT_R8G8B8A8);
+    CHECK(Rasterize(*f, im.s) == 1);
+    const auto ch = [&](std::uint32_t x, std::uint32_t y, int k) { return int((im.At(x, y) >> (8 * k)) & 0xFF); };
+    CHECK(ch(2, 5, 0) == 255 && ch(2, 5, 2) == 0);                    // left: red
+    CHECK(ch(38, 5, 0) == 0 && ch(38, 5, 2) >= 120 && ch(38, 5, 2) <= 136);  // right: half blue over black
+    CHECK(ch(2, 25, 0) == 0 && ch(60, 5, 0) == 0);                    // nothing outside the box
+    // Unregistering stops drawing.
+    shvi_ps5_image_set(9, nullptr, 0, 0);
+    Image none(8, 8);
+    CHECK(Rasterize(*f, none.s) == 0);
+}
+
 // The SDK's menu, laid out by shvi::ui and drawn the way vi::EngineBackend hands it over.
 static void TestMenuFrame() {
     shvi::ui::Menu menu("SCRIPTHOOK VI");
@@ -325,6 +349,7 @@ int main() {
     TestFormats();
     TestText();
     TestImagesSkipped();
+    TestImagesDrawn();
     TestMenuFrame();
     TestTiledAddress();
     TestTiledRaster();

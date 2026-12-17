@@ -14,6 +14,8 @@
  */
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -407,6 +409,104 @@ run_map_image_retry(pid_t pid, int install_hooks, shvi_hooks_state *hk_out) {
     return rc;
 }
 
+/* GTA VI runs in a sandbox whose root is /mnt/sandbox/<title>_000: /data is not in it, so a mod's files (ViceMenu's
+ * settings and previews) and the runtime's own log can't be reached from inside the game. Mount the real /data at
+ * <sandbox>/data (nullfs, as homebrew tools do), so the game sees /data as the loader does. Read-only checks first;
+ * an existing mount is left as it is. Returns 1 when /data is visible in the game's sandbox. */
+int sceKernelGetAppInfo(pid_t pid, void *info);
+#include <unistd.h>  /* syscall */
+struct shvi_iov { const void *base; size_t len; };
+static int
+mount_data_into_game(pid_t pid) {
+    struct { uint32_t app_id; uint64_t unk; char title_id[14]; char pad[0x3c]; } ai;
+    memset(&ai, 0, sizeof(ai));
+    if (sceKernelGetAppInfo(pid, &ai) != 0 || !ai.title_id[0]) {
+        klog_printf("shvi: data mount: no title id for pid %d\n", (int)pid);
+        return 0;
+    }
+    ai.title_id[sizeof(ai.title_id) - 1] = '\0';
+    char root[128], point[160], probe[192];
+    snprintf(root, sizeof(root), "/mnt/sandbox/%s_000", ai.title_id);
+    DIR *d = opendir(root);
+    if (!d) {
+        klog_printf("shvi: data mount: %s not found (errno %d)\n", root, errno);
+        return 0;
+    }
+    closedir(d);
+    snprintf(point, sizeof(point), "%s/data", root);
+    snprintf(probe, sizeof(probe), "%s/shvi", point);
+    if ((d = opendir(probe)) != NULL) {  /* /data/shvi already shows there: mounted before */
+        closedir(d);
+        klog_printf("shvi: data mount: /data is already visible in %s\n", root);
+        return 1;
+    }
+    mkdir(point, 0777);
+    struct shvi_iov iov[] = {
+        {"fstype", 7}, {"nullfs", 7}, {"fspath", 7}, {point, strlen(point) + 1}, {"target", 7}, {"/data", 6},
+    };
+    const long r = (long)syscall(378 /* nmount */, iov, 6, 0);
+    const int err = errno;
+    if ((d = opendir(probe)) != NULL) {
+        closedir(d);
+        klog_printf("shvi: data mount: /data mounted at %s; the game can read and write /data now\n", point);
+        return 1;
+    }
+    klog_printf("shvi: data mount: nmount %s -> %ld (errno %d); mods in the game can't reach /data\n", point, r, err);
+    return 0;
+}
+
+/* The runtime runs inside GTA VI, whose sandbox cannot create /data/shvi/shvi.log, so its lines go to the kernel
+ * log as "[shvi] ...". After a successful load the loader stays in the background and copies those lines to
+ * /data/shvi/shvi.log (flushed per line) until the game exits. If something else already reads /dev/klog (a klog
+ * server payload), the lines stay in the kernel log and the loader says so. */
+static void
+relay_runtime_log(pid_t pid) {
+    int kfd = open("/dev/klog", O_RDONLY);
+    if (kfd < 0) {
+        klog_printf("shvi: log relay: cannot open /dev/klog (errno %d; a klog server may hold it); the runtime's "
+                    "lines stay in the kernel log\n", errno);
+        return;
+    }
+    FILE *out = fopen(LOG_DIR "/shvi.log", "a");
+    if (!out) {
+        klog_printf("shvi: log relay: cannot open %s/shvi.log (errno %d)\n", LOG_DIR, errno);
+        close(kfd);
+        return;
+    }
+    fprintf(out, "==== runtime log (loader %s), game pid %d, time %lld ====\n", SHVI_LOADER_VERSION, (int)pid,
+            (long long)time(NULL));
+    fflush(out);
+    klog_printf("shvi: log relay: copying the runtime's [shvi] lines to %s/shvi.log until the game exits\n", LOG_DIR);
+    char buf[2048], line[1024];
+    size_t len = 0;
+    while (kill(pid, 0) == 0) {
+        ssize_t n = read(kfd, buf, sizeof buf);
+        if (n <= 0) {
+            usleep(100u * 1000u);
+            continue;
+        }
+        for (ssize_t i = 0; i < n; ++i) {
+            const char c = buf[i];
+            if (c != '\n' && len < sizeof line - 1) {
+                line[len++] = c;
+                continue;
+            }
+            if (c != '\n') continue;  /* overlong line: keep its start, drop the rest */
+            line[len] = '\0';
+            const char *at = strstr(line, "[shvi] ");
+            if (at) {
+                fputs(at + 7, out);
+                fputc('\n', out);
+                fflush(out);
+            }
+            len = 0;
+        }
+    }
+    fprintf(out, "==== game pid %d exited ====\n", (int)pid);
+    fclose(out);
+    close(kfd);
+}
+
 /* The player's path (ScriptHookVI.elf): no ptrace. Plant the kcall stub, map + start + hook, take the stub
  * out again. A second send into a game that already runs the hooks only says so: it changes nothing. */
 static int
@@ -428,6 +528,8 @@ run_noptrace(pid_t pid) {
                     rec.mod);
         return 0;
     }
+
+    const int dataMounted = mount_data_into_game(pid);
 
     /* Plant the stub. Right after the game starts its image may not be fully laid out yet (no cave /
      * regions), so wait for it rather than failing the send. */
@@ -466,6 +568,7 @@ run_noptrace(pid_t pid) {
     if (shvi_kcall_active()) {
         shvi_kcall_shutdown(pid, hk.ctrl_addr, offsetof(shvi_ps5_control_page, pad_original));
     }
+    if (rc == 0 && !dataMounted) relay_runtime_log(pid);  /* mounted: the runtime writes shvi.log itself */
     return rc;
 }
 
@@ -531,7 +634,7 @@ run_probe_tramp(pid_t pid) {
 int
 main(int argc, char *argv[]) {
     shvi_filelog_banner();
-    shvi_notify("ScriptHookVI v15 (no ptrace) started");
+    shvi_notify("ScriptHookVI v15.5 (no ptrace) started");
     /* argv[1] may be a mode flag (--jit-selftest), else the process-name override. */
     const char *mode = NULL;
     int ai = 1;
