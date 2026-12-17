@@ -302,6 +302,94 @@ void TestRasterReuse() {
     g_fake = nullptr;
 }
 
+// Split items, quads and the menu pushed twice into the same list buffer (two script updates in one
+// rendered frame): every run is overwritten in place, nothing stacks, and the menu stays on top (last).
+void TestSameBufferOrder() {
+    Fake f;
+    g_fake = &f;
+    g_acq = g_rel = 0;
+    f.gpu.resize(kBlockBytes + 0x10000);
+    f.list.resize(2 * kBufferStride);
+    std::memcpy(f.tsharp, kGameBc1, sizeof f.tsharp);
+    const std::uint64_t tp = reinterpret_cast<std::uintptr_t>(f.tsharp);
+    std::memcpy(f.tmpl + 0x78, &tp, 8);
+    Env env;
+    env.gpuMem = (reinterpret_cast<std::uintptr_t>(f.gpu.data()) + 0xFFFF) & ~std::uintptr_t(0xFFFF);
+    env.gpuMemSize = kBlockBytes;
+    env.list = reinterpret_cast<std::uintptr_t>(f.list.data());
+    env.listIndex = reinterpret_cast<std::uintptr_t>(&f.index);
+    env.lock = reinterpret_cast<std::uintptr_t>(&f.lock);
+    env.acquire = &Acquire;
+    env.release = &Release;
+    env.lookup = &Lookup;
+    env.log = &Log;
+    Overlay o;
+    Overlay::Quad q0[1] = {{0.1f, 0.2f, 0.05f, 0.01f, 0x2DFF23FFu}};
+    CHECK(!o.Quads(q0, 1));  // not ready yet: the caller must draw them itself
+    CHECK(o.Init(env));
+    f.index = 0;
+    std::uint8_t* buf = f.list.data();
+    auto count = [&] { return Get<std::uint32_t>(buf, kCountOffset); };
+    const std::uint32_t W = 256, H = 128;
+    std::vector<std::vector<std::uint8_t>> scan(3, std::vector<std::uint8_t>(W * H * 4, 0xC0));
+    SplitFrame sf;
+    sf.mode = kSplitVertical, sf.width = W, sf.height = H, sf.format = 28, sf.count = 3, sf.current = 0, sf.settled = true;
+    for (int i = 0; i < 3; ++i) sf.buffers[i] = reinterpret_cast<std::uintptr_t>(scan[i].data());
+    const shvi::draw::Frame menu{R(0.6f, 0.2f, 0.3f, 0.5f, 0x101820E0), T("Trainer", 0.62f, 0.22f, 0.5f, 0xFFFFFFFF)};
+    // a game item already in the buffer stays first
+    WriteItem(buf, 0x1234, 0, 0, 1, 1, 0xFFFFFFFFu, 0, 0, 1, 1);
+    std::uint32_t one = 1;
+    std::memcpy(buf + kCountOffset, &one, 4);
+    for (int update = 0; update < 3; ++update) {  // three updates, same buffer, no reset in between
+        o.Split(sf);
+        Overlay::Quad q[2] = {{0.1f, 0.2f, 0.05f, 0.01f, 0x2DFF23FFu}, {0.3f, 0.4f, 0.02f, 0.03f, 0xFFFFFFFFu}};
+        CHECK(o.Quads(q, update == 2 ? 1 : 2));
+        CHECK(o.Tick(menu));
+        CHECK(count() == 1 + 4 + Overlay::kMaxQuads + 1);
+        CHECK(Get<std::uint64_t>(buf, 0) == 0x1234);  // the game's item
+        // quads after the split run: values, then blank slots
+        const std::uint8_t* q1 = buf + std::size_t(1 + 4) * kItemBytes;
+        CHECK(Get<std::uint64_t>(q1, 0) == 0 && Get<float>(q1, 12) == 0.1f && Get<float>(q1, 20) == 0.1f + 0.05f);
+        const std::uint8_t* q2 = q1 + kItemBytes;
+        if (update == 2) CHECK(Get<std::uint32_t>(q2, 44) == 0 && Get<float>(q2, 20) == Get<float>(q2, 12));
+        else CHECK(Get<float>(q2, 12) == 0.3f);
+        // the menu is the very last item
+        const std::uint8_t* last = buf + std::size_t(count() - 1) * kItemBytes;
+        CHECK(Get<std::uint64_t>(last, 0) == o.Texture(0) || Get<std::uint64_t>(last, 0) == o.Texture(1));
+    }
+    // A fresh buffer (the game reset it): everything appended again, in order.
+    std::uint32_t z = 0;
+    std::memcpy(buf + kCountOffset, &z, 4);
+    o.Split(sf);
+    Overlay::Quad q[1] = {{0.5f, 0.5f, 0.01f, 0.01f, 0xFF0000FFu}};
+    o.Quads(q, 1);
+    o.Tick(menu);
+    CHECK(count() == 4 + Overlay::kMaxQuads + 1);
+    CHECK(Get<float>(buf + std::size_t(4) * kItemBytes, 12) == 0.5f);
+    // Opaque (split screen): the translucent panel's pixels come out fully opaque.
+    o.SetOpaque(true);
+    for (int i = 0; i < 6; ++i) {  // past the texture reuse wait
+        std::memcpy(buf + kCountOffset, &z, 4);
+        o.Tick(menu);
+    }
+    const auto* px = reinterpret_cast<const std::uint8_t*>(env.gpuMem + kHeaderBytes);
+    // One texture is the earlier translucent raster, the other the opaque one: it has panel pixels, all 0xFF.
+    bool sawTranslucentTex = false, sawOpaqueTex = false;
+    for (int t = 0; t < 2; ++t) {
+        int translucent = 0, opaque = 0;
+        for (std::size_t i = 0; i < std::size_t(kTexW) * 64; ++i) {
+            const std::uint8_t a = px[std::size_t(t) * kTexW * TexHeightFor(env.gpuMemSize) * 4 + i * 4 + 3];
+            if (a == 0xFF) ++opaque; else if (a) ++translucent;
+        }
+        if (translucent > 1000) sawTranslucentTex = true;
+        if (translucent == 0 && opaque > 1000) sawOpaqueTex = true;
+    }
+    CHECK(sawTranslucentTex && sawOpaqueTex);
+    CHECK(g_acq == g_rel);
+    g_acq = g_rel = 0;
+    g_fake = nullptr;
+}
+
 // ---- split screen ----
 void TestSplitHelpers() {
     const NRect l = SplitHalf(kSplitVertical, 0), r = SplitHalf(kSplitVertical, 1);
@@ -395,10 +483,15 @@ void TestSplitFlow() {
                 CHECK(st == (mask == 3 ? kSplitRunning : kSplitWaiting));
                 if (k >= 16) CHECK(st == kSplitRunning);
                 if (st == kSplitRunning) ++running;
-                CHECK(count() == (sf.settled ? 3u : 4u));
+                CHECK(count() == 4u);  // a fixed run: half, half, marker, divider (a fresh half's slot is blank)
                 const std::uint8_t* items = buf;
                 for (int v = 0; v < 2; ++v) {
-                    if (fresh & (1 << v)) continue;
+                    if (fresh & (1 << v)) {
+                        CHECK(Get<std::uint64_t>(items, 0) == 0 && Get<std::uint32_t>(items, 44) == 0 &&
+                              Get<float>(items, 20) == Get<float>(items, 12));  // blank: zero area, transparent
+                        items += kItemBytes;
+                        continue;
+                    }
                     const NRect h = SplitHalf(mode, v);
                     const bool have = (retained & (1 << v)) != 0;
                     CHECK(Get<std::uint64_t>(items, 0) == (have ? o.ScanTexture(sf.current) : 0));
@@ -445,6 +538,7 @@ void TestSplitFlow() {
 
 int main() {
     TestRasterReuse();
+    TestSameBufferOrder();
     TestSplitHelpers();
     TestSplitFlow();
     TestTSharp();

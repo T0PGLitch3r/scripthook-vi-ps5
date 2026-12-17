@@ -105,13 +105,20 @@ void WriteItem(std::uint8_t item[kItemBytes], std::uint64_t tex, float x1, float
     Put<float>(item, 76, v2);
 }
 
+extern "C" int shvi_ps5_image_size(std::uint32_t id, std::uint32_t* w, std::uint32_t* h);
+
 Box FrameBounds(const draw::Frame& f, std::uint32_t w, std::uint32_t h, int pad) {
     const float W = static_cast<float>(w), H = static_cast<float>(h);
     float x0 = W, y0 = H, x1 = 0, y1 = 0;
     for (const draw::Item& it : f) {
-        if ((it.rgba & 0xFF) == 0 || it.kind == draw::Item::Kind::Image) continue;  // images: not drawn here
+        if ((it.rgba & 0xFF) == 0) continue;
         float a0, b0, a1, b1;
-        if (it.kind == draw::Item::Kind::Rect) {
+        if (it.kind == draw::Item::Kind::Image) {
+            std::uint32_t iw = 0, ih = 0;
+            if (it.w <= 0 || shvi_ps5_image_size(it.texture, &iw, &ih) != 0 || !iw) continue;
+            const float hh = it.h > 0 ? it.h * H : it.w * W * float(ih) / float(iw);
+            a0 = it.x * W, b0 = it.y * H, a1 = (it.x + it.w) * W, b1 = b0 + hh;
+        } else if (it.kind == draw::Item::Kind::Rect) {
             if (it.w <= 0 || it.h <= 0) continue;
             a0 = it.x * W, b0 = it.y * H, a1 = (it.x + it.w) * W, b1 = (it.y + it.h) * H;
         } else {
@@ -144,7 +151,8 @@ std::uint64_t FrameHash(const draw::Frame& f) {
     for (const draw::Item& it : f) {
         const std::uint8_t kind = static_cast<std::uint8_t>(it.kind);
         const float v[5] = {it.x, it.y, it.w, it.h, it.scale};
-        const std::int32_t e[3] = {it.align, it.font, static_cast<std::int32_t>(it.text.size())};
+        const std::int32_t e[4] = {it.align, it.font, static_cast<std::int32_t>(it.text.size()),
+                                   static_cast<std::int32_t>(it.texture)};
         mix(&kind, 1), mix(v, sizeof v), mix(&it.rgba, 4), mix(e, sizeof e), mix(it.text.data(), it.text.size());
     }
     return hsh ^ f.size();
@@ -228,6 +236,13 @@ int Overlay::Raster(const draw::Frame& frame) {
     shvi_ps5_surface s{px, static_cast<std::uint32_t>(b.W()), static_cast<std::uint32_t>(b.H()), kTexW,
                        SHVI_PS5_FMT_R8G8B8A8_STRAIGHT, SHVI_PS5_TILE_LINEAR};
     RasterizeRegion(frame, s, b.x0, b.y0, sw, sh);
+    if (opaque_) {  // split screen: every drawn pixel fully opaque
+        for (int y = 0; y < b.H(); ++y) {
+            std::uint8_t* row = px + std::size_t(y) * kTexW * 4;
+            for (int x = 0; x < b.W(); ++x)
+                if (row[x * 4 + 3]) row[x * 4 + 3] = 0xFF;
+        }
+    }
     std::atomic_thread_fence(std::memory_order_seq_cst);  // the pixels land before the item that shows them
     x1_ = float(b.x0) / float(sw), y1_ = float(b.y0) / float(sh);
     x2_ = float(b.x1) / float(sw), y2_ = float(b.y1) / float(sh);
@@ -318,6 +333,53 @@ int ReadMarker(const volatile std::uint8_t* px, int mode) {
     return got;
 }
 
+std::uint32_t Overlay::Reserve(OwnedRun& r, std::uint8_t* buf, volatile std::uint32_t* count, std::uint32_t need) {
+    const std::uint32_t n = *count;
+    bool ours = r.slot >= 0 && std::uint32_t(r.slot) + r.n <= n;
+    if (ours) {  // our first item is still there, byte for byte (a plain loop: no new libc import)
+        const std::uint8_t* it = buf + std::size_t(r.slot) * kItemBytes;
+        for (std::size_t i = 0; i < kItemBytes && ours; ++i) ours = it[i] == r.first[i];
+    }
+    if (ours && r.n == need) return std::uint32_t(r.slot);  // same buffer, same frame: overwrite in place
+    if (ours)                                                // the size changed: blank the old run
+        for (std::uint32_t i = 0; i < r.n; ++i)
+            WriteItem(buf + std::size_t(r.slot + i) * kItemBytes, 0, 0, 0, 0, 0, 0x00000000u, 0, 0, 1, 1);
+    if (n + need > kMaxItems) { r.slot = -1; return ~0u; }
+    r.slot = static_cast<std::int32_t>(n);
+    r.n = need;
+    *count = n + need;
+    return n;
+}
+
+bool Overlay::Quads(const Quad* q, std::uint32_t n) {
+    if (!ready_) return false;
+    if (n) quadsUsed_ = true;
+    if (!quadsUsed_) return true;  // nothing ever drawn: no slots reserved
+    if (n > kMaxQuads) n = kMaxQuads;
+    void* lock = reinterpret_cast<void*>(env_.lock);
+    env_.acquire(lock);
+    bool ok = false;
+    const std::int32_t idx = *reinterpret_cast<volatile const std::int32_t*>(env_.listIndex);
+    if (idx == 0 || idx == 1) {
+        auto* buf = reinterpret_cast<std::uint8_t*>(env_.list + std::uintptr_t(idx) * kBufferStride);
+        auto* count = reinterpret_cast<volatile std::uint32_t*>(buf + kCountOffset);
+        // Always the full kMaxQuads slots, unused ones blank: a constant run never moves past the menu.
+        OwnedRun& r = quadRun_[idx];
+        const std::uint32_t slot = Reserve(r, buf, count, kMaxQuads);
+        if (slot != ~0u) {
+            for (std::uint32_t i = 0; i < kMaxQuads; ++i) {
+                std::uint8_t* it = buf + std::size_t(slot + i) * kItemBytes;
+                if (i < n) WriteItem(it, 0, q[i].x, q[i].y, q[i].x + q[i].w, q[i].y + q[i].h, q[i].rgba, 0, 0, 1, 1);
+                else WriteItem(it, 0, 0, 0, 0, 0, 0x00000000u, 0, 0, 1, 1);
+            }
+            std::memcpy(r.first, buf + std::size_t(slot) * kItemBytes, kItemBytes);
+            ok = true;
+        }
+    }
+    env_.release(lock);
+    return ok;
+}
+
 int Overlay::Split(const SplitFrame& f) {
     if (f.mode != kSplitVertical && f.mode != kSplitHorizontal) {
         splitMisses_ = 0;
@@ -380,11 +442,17 @@ int Overlay::Split(const SplitFrame& f) {
     if (idx == 0 || idx == 1) {
         auto* buf = reinterpret_cast<std::uint8_t*>(env_.list + std::uintptr_t(idx) * kBufferStride);
         auto* count = reinterpret_cast<volatile std::uint32_t*>(buf + kCountOffset);
-        std::uint32_t n = *count;
-        const unsigned needed = 2u + (fresh ? 1u : 2u);
-        if (n + needed <= kMaxItems) {
+        // A fixed run of 4: two halves (a fresh half's slot is left blank), the marker and the divider,
+        // overwritten in place if this buffer already has it (see OwnedRun).
+        OwnedRun& run = splitRun_[idx];
+        const std::uint32_t slot = Reserve(run, buf, count, 4);
+        if (slot != ~0u) {
+            std::uint32_t n = slot;
             for (int v = 0; v < 2; ++v) {
-                if (fresh & (1 << v)) continue;
+                if (fresh & (1 << v)) {
+                    WriteItem(buf + std::size_t(n++) * kItemBytes, 0, 0, 0, 0, 0, 0x00000000u, 0, 0, 1, 1);
+                    continue;
+                }
                 const NRect h = SplitHalf(f.mode, v);
                 const bool have = (retained & (1 << v)) != 0;
                 // A missing half is black, not a misleading duplicate of the other player.
@@ -399,7 +467,7 @@ int Overlay::Split(const SplitFrame& f) {
                 WriteItem(buf + std::size_t(n++) * kItemBytes, 0, 0.5f - dx, 0.0f, 0.5f + dx, 1.0f, 0x000000FFu, 0, 0, 1, 1);
             else
                 WriteItem(buf + std::size_t(n++) * kItemBytes, 0, 0.0f, 0.5f - dy, 1.0f, 0.5f + dy, 0x000000FFu, 0, 0, 1, 1);
-            *count = n;
+            std::memcpy(run.first, buf + std::size_t(slot) * kItemBytes, kItemBytes);
             pushed = true;
         }
     }

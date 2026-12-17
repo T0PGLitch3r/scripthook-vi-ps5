@@ -25,6 +25,7 @@ shvi_ps5_test(draw ENGINE SOURCES ${T}/draw_tests.cpp ${R}/draw.cpp INC ${R})
 shvi_ps5_test(gpu_overlay ENGINE SOURCES ${T}/gpu_overlay_tests.cpp ${R}/gpu_overlay.cpp ${R}/draw.cpp INC ${R})
 shvi_ps5_test(scaleform ENGINE SOURCES ${T}/scaleform_tests.cpp ${R}/draw_scaleform.cpp INC ${R})
 shvi_ps5_test(natives ENGINE SOURCES ${T}/natives_tests.cpp ${R}/natives_ps5.cpp ${R}/native_call.c INC ${R})
+shvi_ps5_test(native_task ENGINE SOURCES ${T}/native_task_tests.cpp ${R}/script_ps5.cpp ${R}/natives_ps5.cpp ${R}/native_call.c INC ${R})
 shvi_ps5_test(flip SOURCES ${T}/flip_tests.c ${R}/flip.c INC ${R})
 shvi_ps5_test(pad_map CXX SOURCES ${T}/pad_map_tests.cpp ${R}/pad_map.c INC ${R})
 

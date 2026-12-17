@@ -233,6 +233,54 @@ bool DrawRect(const shvi_ps5_surface& s, const View& v, const draw::Item& it) {
     return true;
 }
 
+// Images (draw_image): RGBA pixels a mod registered by id (shvi_ps5_image_set); the mod owns them and keeps them
+// alive while registered. Drawn scaled (bilinear), tinted by the item's colour; h <= 0 keeps the image's aspect.
+struct Image { const std::uint8_t* rgba = nullptr; std::uint32_t w = 0, h = 0; };
+constexpr std::uint32_t kMaxImages = 4096;
+Image g_images[kMaxImages];
+
+bool DrawImage(const shvi_ps5_surface& s, const View& v, const draw::Item& it) {
+    if (it.texture == 0 || it.texture >= kMaxImages) return false;
+    const Image im = g_images[it.texture];
+    if (!im.rgba || !im.w || !im.h || it.w <= 0) return false;
+    const float W = v.W, H = v.H;
+    const float wpx = it.w * W;
+    const float hpx = it.h > 0 ? it.h * H : wpx * float(im.h) / float(im.w);
+    const float fx0 = it.x * W - float(v.ox), fy0 = it.y * H - float(v.oy);
+    int x0 = int(std::lround(fx0)), y0 = int(std::lround(fy0));
+    int x1 = int(std::lround(fx0 + wpx)), y1 = int(std::lround(fy0 + hpx));
+    const int cx0 = std::max(x0, 0), cy0 = std::max(y0, 0), cx1 = std::min(x1, int(s.width)), cy1 = std::min(y1, int(s.height));
+    if (cx0 >= cx1 || cy0 >= cy1) return false;
+    const Rgba tint = Unpack(it.rgba);
+    const Target t(s);
+    const float sx = float(im.w) / float(x1 - x0), sy = float(im.h) / float(y1 - y0);
+    for (int y = cy0; y < cy1; ++y) {
+        const float fy = (float(y - y0) + 0.5f) * sy - 0.5f;
+        const int iy = std::clamp(int(fy), 0, int(im.h) - 1), iy2 = std::min(iy + 1, int(im.h) - 1);
+        const int wy = std::clamp(int((fy - float(iy)) * 256.0f), 0, 256);
+        for (int x = cx0; x < cx1; ++x) {
+            const float fx = (float(x - x0) + 0.5f) * sx - 0.5f;
+            const int ix = std::clamp(int(fx), 0, int(im.w) - 1), ix2 = std::min(ix + 1, int(im.w) - 1);
+            const int wx = std::clamp(int((fx - float(ix)) * 256.0f), 0, 256);
+            const std::uint8_t* p00 = im.rgba + (std::size_t(iy) * im.w + ix) * 4;
+            const std::uint8_t* p01 = im.rgba + (std::size_t(iy) * im.w + ix2) * 4;
+            const std::uint8_t* p10 = im.rgba + (std::size_t(iy2) * im.w + ix) * 4;
+            const std::uint8_t* p11 = im.rgba + (std::size_t(iy2) * im.w + ix2) * 4;
+            int ch[4];
+            for (int k = 0; k < 4; ++k) {
+                const int top = p00[k] + (((p01[k] - p00[k]) * wx) >> 8);
+                const int bot = p10[k] + (((p11[k] - p10[k]) * wx) >> 8);
+                ch[k] = top + (((bot - top) * wy) >> 8);
+            }
+            Rgba c{ch[0] * tint.r / 255, ch[1] * tint.g / 255, ch[2] * tint.b / 255, ch[3] * tint.a / 255};
+            if (c.a <= 0) continue;
+            c = ForSurface(c, s.format);
+            Blend(t.At(x, y), s.format, c, c.a >= 255 ? 256 : c.a);
+        }
+    }
+    return true;
+}
+
 bool DrawText(const shvi_ps5_surface& s, const View& v, const draw::Item& it) {
     const float px = it.scale * v.H * kTextScale;
     Rgba c = Unpack(it.rgba);
@@ -347,7 +395,10 @@ int RasterizeRegion(const draw::Frame& frame, const shvi_ps5_surface& s, int ox,
     const View v{static_cast<float>(screenW), static_cast<float>(screenH), ox, oy};
     int n = 0;
     for (const draw::Item& it : frame) {
-        if (it.kind == draw::Item::Kind::Image) continue;  // no textures on this renderer
+        if (it.kind == draw::Item::Kind::Image) {
+            n += DrawImage(s, v, it) ? 1 : 0;
+            continue;
+        }
         n += (it.kind == draw::Item::Kind::Rect ? DrawRect(s, v, it) : DrawText(s, v, it)) ? 1 : 0;
     }
     return n;
@@ -364,3 +415,20 @@ void Fill(const shvi_ps5_surface& s, std::uint32_t rgba) {
 }
 
 }  // namespace shvi::ps5
+
+// A mod's image for draw_image, by id (1..4095): rgba = w x h straight-alpha RGBA bytes, kept alive by the mod until
+// it registers null for that id. The image's size for an item with h <= 0 (keep aspect) comes from here too.
+extern "C" int shvi_ps5_image_set(std::uint32_t id, const std::uint8_t* rgba, std::uint32_t w, std::uint32_t h) {
+    if (id == 0 || id >= shvi::ps5::kMaxImages) return -1;
+    shvi::ps5::g_images[id] = shvi::ps5::Image{rgba, rgba ? w : 0, rgba ? h : 0};
+    return 0;
+}
+extern "C" int shvi_ps5_image_size(std::uint32_t id, std::uint32_t* w, std::uint32_t* h) {
+    if (id == 0 || id >= shvi::ps5::kMaxImages || !shvi::ps5::g_images[id].rgba) return -1;
+    *w = shvi::ps5::g_images[id].w, *h = shvi::ps5::g_images[id].h;
+    return 0;
+}
+// draw_image for a mod: an image item in this tick's frame.
+extern "C" void shvi_ps5_draw_image(std::uint32_t id, float x, float y, float w, float h, std::uint32_t rgba) {
+    shvi::draw::List().AddImage(id, x, y, w, h, rgba);
+}

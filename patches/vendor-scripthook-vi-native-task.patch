@@ -1,0 +1,40 @@
+--- a/src/engine/host.h
++++ b/src/engine/host.h
+@@ -73,6 +73,11 @@
+     virtual int TaskIsCompleted(std::uint64_t /*task*/, std::int32_t* /*done*/) {
+         return SHVI_E_UNSUPPORTED;
+     }
++    // ABI 1.9 script_native_task: an async native with a closed Task<T> type (by its 64-bit hash) -> task.
++    virtual int NativeTask(std::uint64_t /*native*/, std::uint64_t /*taskType*/, const std::uint64_t* /*args*/,
++                           std::uint32_t /*argc*/, std::uint64_t* /*task*/) {
++        return SHVI_E_UNSUPPORTED;
++    }
+     virtual int OwnerTick() { return SHVI_OK; }
+     // ABI 1.14 game_call with SHVI_CALL_SCRIPT_HEAP: run fn(user) inside the game's script heap.
+     virtual int RunInScriptHeap(void (* /*fn*/)(void*), void* /*user*/) { return SHVI_E_UNSUPPORTED; }
+--- a/src/engine/host.cpp
++++ b/src/engine/host.cpp
+@@ -131,10 +131,20 @@
+     static int HudHelpClear(std::uint64_t) { return SHVI_E_UNSUPPORTED; }
+     static int ScriptContextEnter(std::uint32_t) { return SHVI_E_UNSUPPORTED; }
+     static int ScriptContextLeave() { return SHVI_E_UNSUPPORTED; }
+-    static int ScriptNativeTask(std::uint64_t, std::uint64_t, const std::uint64_t*, std::uint32_t, std::uint64_t*) {
+-        return SHVI_E_UNSUPPORTED;
++    static int ScriptNativeTask(std::uint64_t native, std::uint64_t taskType, const std::uint64_t* args,
++                                std::uint32_t argc, std::uint64_t* task) {
++        if (!g_host) return SHVI_E_NOT_READY;
++        if (!task || (argc && !args)) return SHVI_E_INVALID_ARG;
++        *task = 0;
++        if (H().Blocked()) return SHVI_E_BLOCKED;
++        return H().scripts_->NativeTask(native, taskType, args, argc, task);
++    }
++    static int ScriptTaskIsCompleted(std::uint64_t task, std::int32_t* done) {
++        if (!g_host) return SHVI_E_NOT_READY;
++        if (!task || !done) return SHVI_E_INVALID_ARG;
++        *done = 0;
++        return H().scripts_->TaskIsCompleted(task, done);
+     }
+-    static int ScriptTaskIsCompleted(std::uint64_t, std::int32_t*) { return SHVI_E_UNSUPPORTED; }
+     static int ScriptOwnerTick() { return SHVI_OK; }  // no game scripts here: nothing to wait for
+     // ABI 1.11: no screen or input here.
+     static int InputBlock(std::uint32_t) { return SHVI_E_UNSUPPORTED; }

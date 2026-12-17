@@ -148,6 +148,17 @@ public:
     static constexpr std::uint64_t kReuseTicks = 4;
     std::uintptr_t Texture(int i) const { return obj_[i & 1]; }
 
+    // Solid quads (crosshairs, lock-on markers, health-bar fills), drawn by the GPU every frame without a CPU
+    // raster. Per tick, before Tick(); n = 0 keeps the reserved slots blank. Returns false if not queued.
+    struct Quad { float x, y, w, h; std::uint32_t rgba; };
+    static constexpr std::uint32_t kMaxQuads = 64;
+    bool Quads(const Quad* q, std::uint32_t n);
+    // Split screen draws the overlay opaque: the retained half already holds last frame's overlay, and a
+    // translucent panel over it showed the old menu through the new one.
+    void SetOpaque(bool on) {
+        if (on != opaque_) { opaque_ = on; hash_ = 0; }
+    }
+
     // Split screen, per tick, before Tick(): queue the other half's copy, the view marker and a divider.
     // Returns a SplitStatus.
     int Split(const SplitFrame& f);
@@ -173,6 +184,17 @@ private:
     float x1_ = 0, y1_ = 0, x2_ = 0, y2_ = 0, u2_ = 0, v2_ = 0;  // the current texture's quad and UVs
     std::uint64_t rasters_ = 0, pushes_ = 0, drops_ = 0, replaced_ = 0, deferred_ = 0;
     std::uint64_t ticks_ = 0, pushedAt_[2] = {};  // tick of the last push of each texture (0: never)
+    bool opaque_ = false, quadsUsed_ = false;
+    // A run of our own items in one list buffer. The game can run two script updates per rendered frame,
+    // which pushes into the same buffer twice: the run is then overwritten in place (never appended again),
+    // so the order split items < quads < menu holds and nothing stacks.
+    struct OwnedRun {
+        std::int32_t slot = -1;
+        std::uint32_t n = 0;
+        std::uint8_t first[80] = {};
+    };
+    OwnedRun splitRun_[2], quadRun_[2];
+    std::uint32_t Reserve(OwnedRun& r, std::uint8_t* buf, volatile std::uint32_t* count, std::uint32_t need);
     // Split screen: a texture object + descriptor per scan-out buffer (header page +0x2000 / +0x1000).
     std::uint32_t tmplTs_[8] = {};
     std::uintptr_t scanObj_[8] = {};
