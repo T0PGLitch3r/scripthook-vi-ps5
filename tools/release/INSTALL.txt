@@ -3,7 +3,7 @@ ScriptHook VI for PS5 @VERSION@ (engine @ENGINE@) - install
 
 Story mode only. Stay offline. You need your own legal copy of the game.
 Jailbroken PS5 with an ELF loader listening on port 9021 (elfldr), FTP server on port 2121, game 01.002.001.
-Full guide: https://github.com/modpapi/scripthook-vi-ps5#install
+Full guide: https://github.com/T0PGLitch3r/scripthook-vi-ps5#install
 
 With the shvi CLI (https://shvi.lol)
 -----------------------------------

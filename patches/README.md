@@ -1,7 +1,7 @@
 # Patches to vendor/scripthook-vi
 
-`vendor/scripthook-vi` is a git submodule of upstream [modpapi/scripthook-vi](https://github.com/modpapi/scripthook-vi)
-(at `013488c`, v0.6.0), so this fork can't hold changes to it directly. They are kept here instead.
+`vendor/scripthook-vi` is a git submodule: modpapi's engine at `013488c` (v0.6.0), fetched from the public copy
+[L7NEG/scripthook-vi](https://github.com/L7NEG/scripthook-vi) because the original can no longer be reached. This repository can't hold changes to it directly. They are kept here instead.
 
 | Patch | Since | What it does |
 |---|---|---|

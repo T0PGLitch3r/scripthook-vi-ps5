@@ -1,7 +1,7 @@
 # ScriptHook VI on PS5
 
 This is the PS5 platform of the ScriptHook VI engine. Use story mode only. Stay offline. Keep the console off PSN.
-This platform lives in [modpapi/scripthook-vi-ps5](https://github.com/modpapi/scripthook-vi-ps5) and builds on the engine in `vendor/scripthook-vi`. The design notes are in
+This platform lives in [T0PGLitch3r/scripthook-vi-ps5](https://github.com/T0PGLitch3r/scripthook-vi-ps5) and builds on the engine in `vendor/scripthook-vi`. The design notes are in
 [`docs/ps5/`](../../docs/ps5/). This platform uses only open-source homebrew tools. It uses no Sony SDK material. It shares no proprietary files.
 
 > This is a research and education project. It uses reverse engineering. It shares no

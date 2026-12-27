@@ -11,12 +11,9 @@
 # the RELEASE_PLEASE_TOKEN secret the script approves them itself.
 name: engine-bump
 
+# By hand only: modpapi/scripthook-vi can no longer be reached.
 on:
-  schedule:
-    - cron: "17 */6 * * *"
   workflow_dispatch:
-  repository_dispatch:
-    types: [engine-release]
 
 permissions:
   contents: write

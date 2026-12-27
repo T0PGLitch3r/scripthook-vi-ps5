@@ -17,10 +17,8 @@
 #   shvi-release.json               for tools: the engine release, plugin ABI, game builds and asset hashes
 name: release
 
+# By hand only: this repository releases the loader by hand (README, "Releases and the engine version").
 on:
-  push:
-    branches: [main]
-    tags: ["v*"]
   workflow_dispatch:
 
 permissions:
