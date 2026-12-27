@@ -6,8 +6,9 @@ ScriptHook VI engine inside the game. The same C and C++ mods that run on the PC
 source.
 
 ScriptHook VI and this port were made by **modpapi**, whose repositories can no longer be reached. This repository
-carries the PS5 port on: the loader since v15 (no ptrace, no reboot) is maintained here by T0PGLitch3r. It
-stays under the GPL-3.0, see [LICENSE](LICENSE).
+carries the PS5 port on. The loader since v15 (no ptrace, no reboot) is made by
+**[T0PGLitch3r](https://github.com/T0PGLitch3r)** with help from Claude. It stays under the GPL-3.0, see
+[LICENSE](LICENSE).
 
 Story mode only. Stay offline. Keep the console off PSN. You need your own legal copy of the game.
 
