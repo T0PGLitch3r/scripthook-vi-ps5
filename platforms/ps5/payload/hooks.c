@@ -1,5 +1,6 @@
 /* Install the in-game hooks. See hooks.h. This is console glue over the host-tested byte builders. */
 #include "hooks.h"
+#include "../runtime/mod_request.h"
 
 #include <string.h>
 
@@ -100,7 +101,7 @@ need_export(const shvi_mapped_image *m, const shvi_elf_image *img, const uint8_t
 #define SHVI_GPU_MEM_SIZE  (0x10000ull + 2ull * 1024 * 1024 * 4) /* header page + two 1024x1024 RGBA8 */
 #define SHVI_PROT_CPU_RW_GPU_R 0x13 /* SCE_KERNEL_PROT_CPU_READ | CPU_WRITE | GPU_READ */
 static uint64_t
-alloc_gpu_mem(pid_t pid, uint64_t *got_size) {
+alloc_gpu_mem(pid_t pid, const uint64_t *sizes, size_t nsizes, uint64_t *got_size) {
     intptr_t alloc_fn = remote_resolve(pid, "sceKernelAllocateMainDirectMemory");
     intptr_t map_fn = remote_resolve(pid, "sceKernelMapDirectMemory");
     intptr_t release_fn = remote_resolve(pid, "sceKernelReleaseDirectMemory");
@@ -138,13 +139,11 @@ alloc_gpu_mem(pid_t pid, uint64_t *got_size) {
                     (unsigned long long)total, (unsigned long long)v1, (unsigned long long)v0, (unsigned)rc);
     }
 
-    static const uint64_t sizes[] = {SHVI_GPU_MEM_SIZE, 0x10000ull + 2ull * 1024 * 512 * 4,
-                                     0x10000ull + 2ull * 1024 * 256 * 4, 0x10000ull + 2ull * 1024 * 128 * 4};
     static const int mtypes[] = {0, 3, 10};
     uint64_t addr = 0;
 
     /* System flexible memory first: it does not come out of the game's ~2 MiB. */
-    for (size_t si = 0; si < sizeof sizes / sizeof sizes[0] && !addr; ++si) {
+    for (size_t si = 0; si < nsizes && !addr; ++si) {
         int sok = 0;
         int64_t a = remote_mmap_sysflex(&c, sizes[si], SHVI_PROT_CPU_RW_GPU_R, &sok);
         if (sok) {
@@ -156,7 +155,7 @@ alloc_gpu_mem(pid_t pid, uint64_t *got_size) {
 
     /* Then the game's budget, never leaving it less than this free. */
     const uint64_t kReserve = 0x200000ull;
-    for (size_t si = 0; si < sizeof sizes / sizeof sizes[0] && !addr; ++si) {
+    for (size_t si = 0; si < nsizes && !addr; ++si) {
         const uint64_t size = sizes[si];
         if (avail_flex != (uint64_t)-1 && size + kReserve > avail_flex) {
             mem_log("gpu-mem: skip %#llx: would leave less than the reserve %#llx free", (unsigned long long)size,
@@ -510,6 +509,35 @@ install_link_detour(pid_t pid, uint64_t link_addr, uint64_t thunk, uint64_t tram
     return 0;
 }
 
+/* What the mod asks for (runtime/mod_request.h). Never fatal: what can't be had stays 0. */
+static void
+serve_mod_request(pid_t pid, const shvi_mapped_image *m, const shvi_elf_image *img, const uint8_t *elf, uint64_t game_base) {
+    const uint64_t at = shvi_image_export(m, img, elf, "shvi_ps5_mod_request");
+    shvi_ps5_mod_request_t q;
+    if (!at || shvi_target_read(pid, at, &q, sizeof q) || q.magic != SHVI_MOD_REQUEST_MAGIC) return;
+    uint64_t sizes[2];
+    size_t n = 0;
+    for (int i = 0; i < 2; ++i)
+        if (q.want[i] && q.want[i] <= 0x800000ull) sizes[n++] = (q.want[i] + 0xFFFF) & ~0xFFFFull;
+    q.mem = q.mem_size = q.unlocked = 0;
+    if (n) q.mem = alloc_gpu_mem(pid, sizes, n, &q.mem_size);
+    if (!q.mem) q.mem_size = 0;
+    if (q.rva && q.rva < 0x10000000ull && q.len && q.len <= sizeof q.expect && (q.rva & 0x3FFF) + q.len <= 0x4000) {
+        uint8_t now[sizeof q.expect];
+        const uint64_t a = game_base + q.rva;
+        const int prot = kernel_get_vmem_protection(pid, (intptr_t)a, q.len);
+        /* data only: a page of code is never left writable */
+        if (prot >= 0 && !(prot & PROT_EXEC) && shvi_target_read(pid, a, now, q.len) == 0 && memcmp(now, q.expect, q.len) == 0 &&
+            ((prot & PROT_WRITE) || kernel_set_vmem_protection(pid, (intptr_t)(a & ~0x3FFFull), 0x4000, prot | PROT_WRITE) == 0)) {
+            q.unlocked = 1;
+        }
+        klog_printf("shvi: mod request: image+%#llx prot %#x -> %s\n", (unsigned long long)q.rva, (unsigned)prot,
+                    q.unlocked ? "writable" : "left as it is");
+    }
+    klog_printf("shvi: mod request: %#llx bytes at %#llx\n", (unsigned long long)q.mem_size, (unsigned long long)q.mem);
+    shvi_target_write(pid, at, &q, sizeof q);
+}
+
 int
 shvi_hooks_install(pid_t pid, const shvi_mapped_image *m, const shvi_elf_image *img, const uint8_t *elf,
                    size_t len, shvi_hooks_state *st) {
@@ -562,9 +590,13 @@ shvi_hooks_install(pid_t pid, const shvi_mapped_image *m, const shvi_elf_image *
     if (cp.profile.gfx_list && cp.profile.gfx_list_index && cp.profile.native_lock_acquire &&
         cp.profile.native_lock_release && cp.profile.txd_lookup) {
         uint64_t got = 0;
-        cp.gpu_mem = alloc_gpu_mem(pid, &got);
+        static const uint64_t sizes[] = {SHVI_GPU_MEM_SIZE, 0x10000ull + 2ull * 1024 * 512 * 4,
+                                         0x10000ull + 2ull * 1024 * 256 * 4, 0x10000ull + 2ull * 1024 * 128 * 4};
+        cp.gpu_mem = alloc_gpu_mem(pid, sizes, sizeof sizes / sizeof sizes[0], &got);
         cp.gpu_mem_size = cp.gpu_mem ? got : 0;
     }
+
+    serve_mod_request(pid, m, img, elf, game_base);
 
     /* The decoupled runtime thread sleeps through the game's sceKernelUsleep between frame-signal polls. */
     cp.usleep_fn = (uint64_t)remote_resolve(pid, "sceKernelUsleep");

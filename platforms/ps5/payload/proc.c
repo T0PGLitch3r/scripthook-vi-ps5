@@ -73,7 +73,7 @@ find_game(const char *name) {
     }
 
     int ambiguous = 0;
-    pid_t pid = shvi_select_game_pid(ents, n, name, getpid(), &ambiguous);
+    pid_t pid = shvi_select_vi_pid(ents, n, name, getpid(), &ambiguous);
 
     free(ents);
     free(buf);

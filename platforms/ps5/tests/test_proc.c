@@ -8,6 +8,7 @@
  */
 #include "../payload/proc.h"
 
+#include <assert.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -150,7 +151,24 @@ static void test_tdname_still_matches_when_no_comm_match(void) {
     CHECK(amb == 0);
 }
 
+/* v15.6: only the game itself. The first line-up is the console's of 2026-12-26: a system app was taken. */
+static void test_vi_only(void) {
+    int amb = 0;
+    shvi_proc_ent sys[] = {{65, "SceSpZeroConf", "eboot.bin", "NPXS40039"}, {70, "SceMediaCoreServer", "eboot.bin", ""}, {80, "eboot.bin", "eboot.bin", "NPXS40140"}};
+    assert(shvi_select_game_pid(sys, 1, "eboot.bin", 999, &amb) == 65); /* what v15.5 did */
+    assert(shvi_select_vi_pid(sys, 3, "eboot.bin", 999, &amb) == -1 && !amb);
+    shvi_proc_ent all[] = {sys[0], sys[1], sys[2], {112, "eboot.bin", "eboot.bin", "PPSA38500"}, {120, "eboot.bin", "x", "PPSA01234"}};
+    assert(shvi_select_vi_pid(all, 5, "eboot.bin", 999, &amb) == 112 && !amb);
+    shvi_proc_ent odd[] = {sys[0], {112, "gta6", "main", "PPSA38500"}};
+    assert(shvi_select_vi_pid(odd, 2, "eboot.bin", 999, &amb) == 112 && !amb);
+    shvi_proc_ent region[] = {sys[0], {113, "eboot.bin", "eboot.bin", "PPSA38501"}};
+    assert(shvi_select_vi_pid(region, 2, "eboot.bin", 999, &amb) == 113 && !amb);
+    shvi_proc_ent two[] = {{1, "eboot.bin", "", "PPSA00001"}, {2, "eboot.bin", "", "PPSA00002"}};
+    assert(shvi_select_vi_pid(two, 2, "eboot.bin", 999, &amb) == -1 && amb);
+}
+
 int main(void) {
+    test_vi_only();
     test_single_match_by_comm();
     test_match_by_tdname();
     test_skips_self();

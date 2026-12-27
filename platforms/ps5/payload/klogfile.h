@@ -8,7 +8,7 @@
 
 #include <ps5/klog.h>
 
-#define SHVI_LOADER_VERSION "2026-12-15 v15.5-noptrace"
+#define SHVI_LOADER_VERSION "2026-12-26 v15.7-noptrace"
 #define SHVI_LOADER_LOG "/data/shvi/loader.log"
 
 #ifdef __cplusplus

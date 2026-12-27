@@ -37,6 +37,14 @@ pid_t shvi_select_game_pid(const shvi_proc_ent *ents, size_t n,
                            const char *name, pid_t self_pid,
                            int *ambiguous);
 
+/* GTA VI's own title id: it wins over every name. */
+#define SHVI_GAME_TITLE "PPSA38500"
+
+/* The policy the loader uses (v15.6). A process whose title id is SHVI_GAME_TITLE; without one, the policy above
+ * among real games only: a title id of four letters and five digits that is not a system app's (NPXS...). A system
+ * app or service that borrows the name "eboot.bin" is never taken, even when nothing else runs. */
+pid_t shvi_select_vi_pid(const shvi_proc_ent *ents, size_t n, const char *name, pid_t self_pid, int *ambiguous);
+
 /* Query the kernel and apply the policy. PS5 only (it uses sysctl and
  * kinfo_proc). Returns the game pid, or -1 if not found or ambiguous. */
 pid_t find_game(const char *name);

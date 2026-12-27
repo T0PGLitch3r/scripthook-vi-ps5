@@ -529,6 +529,21 @@ run_noptrace(pid_t pid) {
         return 0;
     }
 
+    {
+        char mods[512], first[256];
+        const int n = list_mods(mods, sizeof mods);
+        const int have = first_mod_path(first, sizeof first);
+        klog_printf("shvi: game pid %d; mods folder: %d .elf (%s); loading %s\n", (int)pid, n, n ? mods : "-", have ? first : "nothing");
+        if (!have) {
+            shvi_notify("ScriptHook VI: no mod .elf in %s; nothing was loaded.", MODS_DIR);
+            return 5;
+        }
+        const char *file = strrchr(first, '/');
+        file = file ? file + 1 : first;
+        if (n > 1) shvi_notify("ScriptHook VI: %d mods in the folder, only one can run: %s. Move the others out.", n, file);
+        else shvi_notify("ScriptHook VI: loading %s", file);
+    }
+
     const int dataMounted = mount_data_into_game(pid);
 
     /* Plant the stub. Right after the game starts its image may not be fully laid out yet (no cave /
@@ -538,7 +553,7 @@ run_noptrace(pid_t pid) {
         krc = shvi_kcall_init(pid);
         if (krc == 0) break;
         const int loading = krc == SHVI_KCALL_E_NOCAVE || krc == SHVI_KCALL_E_REGIONS;
-        const int maybe_loading = krc == SHVI_KCALL_E_PADSLOT && attempt < 3;
+        const int maybe_loading = krc == SHVI_KCALL_E_PADSLOT && attempt < 12;
         if (!loading && !maybe_loading) break;
         if (attempt == 1) shvi_notify("ScriptHook VI: waiting for GTA VI to finish loading...");
         usleep(5u * 1000u * 1000u);
@@ -634,7 +649,7 @@ run_probe_tramp(pid_t pid) {
 int
 main(int argc, char *argv[]) {
     shvi_filelog_banner();
-    shvi_notify("ScriptHookVI v15.5 (no ptrace) started");
+    shvi_notify("ScriptHookVI v15.7 (no ptrace) started");
     /* argv[1] may be a mode flag (--jit-selftest), else the process-name override. */
     const char *mode = NULL;
     int ai = 1;
@@ -664,8 +679,21 @@ main(int argc, char *argv[]) {
 #endif
 
     pid_t pid = find_game(name);
+    if (pid < 0 && mode && !strcmp(mode, "--run")) {
+        klog_printf("shvi: GTA VI is not running yet; waiting up to 5 minutes for it\n");
+        shvi_notify("ScriptHook VI: GTA VI is not running. Start it now; the mod loads by itself.");
+        for (int i = 0; i < 150 && pid < 0; ++i) {
+            usleep(2u * 1000u * 1000u);
+            pid = find_game(name);
+        }
+        if (pid >= 0) {
+            klog_printf("shvi: GTA VI has started (pid %d)\n", (int)pid);
+            usleep(10u * 1000u * 1000u);  /* let it lay out its image and modules */
+        }
+    }
     if (pid < 0) {
-        shvi_notify("shvi: game process not found");
+        klog_printf("shvi: GTA VI was not found; nothing was loaded\n");
+        shvi_notify("ScriptHook VI: GTA VI was not found. Start the game, then send this again.");
         return 1;
     }
 

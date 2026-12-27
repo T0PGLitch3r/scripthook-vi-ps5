@@ -14,6 +14,7 @@
 // their addresses. They read the control page through shvi_ps5_runtime_ctrl (runtime.cpp). The tick thunk
 // is naked x86-64 asm. It must leave the callee's arguments and stack exactly as the game set them. So it
 // is built only for the console. The host dry run never installs hooks.
+#include "pad_filter.h"
 #include "game_profile.h"
 #include "runtime.h"
 
@@ -105,6 +106,8 @@ __asm__(
 // scePadReadState(int handle, ScePadData* data): ScePadData's first field is `uint32_t buttons`. So the
 // button mask is *(uint32_t*)data. Returns the original call's result (>=0 is the number of states read).
 // On failure or a null control page, it leaves the buttons untouched.
+shvi_ps5_pad_filter_t shvi_ps5_pad_filter;
+
 extern "C" int shvi_ps5_pad_thunk(int handle, void* data) {
     shvi_ps5_control_page* ctrl = shvi_ps5_runtime_ctrl;
     using PadReadFn = int (*)(int, void*);
@@ -115,6 +118,7 @@ extern "C" int shvi_ps5_pad_thunk(int handle, void* data) {
     if (rc >= 0 && data) {
         std::uint32_t* buttons = static_cast<std::uint32_t*>(data);
         *buttons = shvi_ps5_runtime_pad(*buttons);
+        shvi_ps5_filter_pad(shvi_ps5_pad_filter, static_cast<unsigned char*>(data));
     }
     return rc;
 }

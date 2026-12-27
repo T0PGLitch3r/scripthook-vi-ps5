@@ -45,6 +45,24 @@ identical. v15 adds:
 
 Restarting GTA VI is still needed to load a *different* mod; a PS5 reboot never is.
 
+## v15.7 changes over v15.5
+
+There is no separate v15.6 release; its changes are in here.
+
+- **Only GTA VI is taken.** v15.5 looked for a process called `eboot.bin`, and with the game not running it could
+  attach to a system app of that name (seen with NPXS40039). The loader now looks for the title id PPSA38500, and
+  otherwise only for a game with that process name, never a system app (`proc_select.c`).
+- **It waits for the game.** Sent before GTA VI runs, it waits up to 5 minutes and then loads by itself.
+- **It keeps trying longer** when the game is still starting and its pad slot is not ready (12 tries, was 3).
+- **It says which mod it loads**, warns when `/data/shvi/mods/` holds more than one .elf, and stops with a message
+  when it holds none. The same goes to `/data/shvi/loader.log`.
+- **A mod can ask the loader for two things** (`runtime/mod_request.h`): up to 8 MiB of memory that the GPU can read, and
+  write access to one small piece (up to 32 bytes) of the game's read-only data. The piece is opened only if it holds
+  the bytes the mod expects, and never if it is code. The console sets access per 16 KiB page, so the rest of that page
+  becomes writable too. A mod that does not ask gets neither, and older mods run as before.
+- **A mod can hold back the pad** (`runtime/pad_filter.h`): how far the left stick leans, and buttons while it leans. The
+  hold runs out by itself after a number of pad reads. This part is compiled into the mod, not into the loader.
+
 ## Tests
 
 `platforms/ps5/tests/noptrace/run.sh` (Linux x86-64, gcc): runs the real `kcall.c` against a fake game

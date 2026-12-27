@@ -56,3 +56,49 @@ pid_t shvi_select_game_pid(const shvi_proc_ent *ents, size_t n,
     }
     return -1;
 }
+
+static int
+is_game_title(const char *t) {
+    if (strlen(t) != 9 || strncmp(t, "NPXS", 4) == 0) return 0;
+    for (int i = 0; i < 9; i++) {
+        if (i < 4 ? (t[i] < 'A' || t[i] > 'Z') : (t[i] < '0' || t[i] > '9')) return 0;
+    }
+    return 1;
+}
+
+pid_t
+shvi_select_vi_pid(const shvi_proc_ent *ents, size_t n, const char *name, pid_t self_pid, int *ambiguous) {
+    *ambiguous = 0;
+    /* The game's own id. More than one process of it (a helper of the game's): the one named `name`. */
+    pid_t only = -1, named = -1;
+    int count = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (ents[i].pid == self_pid || strcmp(ents[i].title, SHVI_GAME_TITLE) != 0) continue;
+        count++;
+        only = ents[i].pid;
+        if (strcmp(ents[i].comm, name) == 0) {
+            if (named != -1 && named != ents[i].pid) {
+                *ambiguous = 1;
+                return -1;
+            }
+            named = ents[i].pid;
+        }
+    }
+    if (named != -1) return named;
+    if (count == 1) return only;
+
+    /* Another region's id: by name, among games only. */
+    pid_t found = -1;
+    for (int field = 1; field <= 2 && found == -1; field++) {
+        for (size_t i = 0; i < n; i++) {
+            const char *v = field == 1 ? ents[i].comm : ents[i].tdname;
+            if (ents[i].pid == self_pid || !is_game_title(ents[i].title) || strcmp(v, name) != 0) continue;
+            if (found != -1 && found != ents[i].pid) {
+                *ambiguous = 1;
+                return -1;
+            }
+            found = ents[i].pid;
+        }
+    }
+    return found;
+}
